@@ -200,6 +200,7 @@ export default function App() {
   const [banner, setBanner] = useState<BannerState | null>(null);
   const lastLocalWriteRef = useRef<number>(0);
   const syncInFlightRef = useRef<boolean>(false);
+  const pendingWritesCountRef = useRef<number>(0);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -258,7 +259,7 @@ export default function App() {
     loadFromBigQuery();
 
     const silentSync = async () => {
-      if (cancelled || syncInFlightRef.current) return;
+      if (cancelled || syncInFlightRef.current || pendingWritesCountRef.current > 0) return;
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastLocalWriteRef.current < 2500) return;
 
@@ -267,7 +268,7 @@ export default function App() {
       try {
         const data = await despensaApi.fetchBootstrap();
         if (cancelled) return;
-        if (lastLocalWriteRef.current > syncStartedAt) return;
+        if (lastLocalWriteRef.current > syncStartedAt || pendingWritesCountRef.current > 0) return;
         setMasterProducts(data.masterProducts);
         setShoppingTrips((prev) => {
           const dirtyIds = dirtyTripIdsRef.current;
@@ -551,31 +552,47 @@ export default function App() {
   };
 
   const handleTogglePurchased = async (tripId: string, itemId: string) => {
-    const trip = shoppingTrips.find((t) => t.id === tripId);
+    const trip = shoppingTripsRef.current.find((t) => t.id === tripId);
     const target = trip?.items.find((i) => i.id === itemId);
     if (!target || target.status === 'replaced') return;
 
-    const unchecking = target.status === 'purchased';
+    const previousStatus = target.status;
+    const previousCompletedAt = trip?.completedAt;
+    const unchecking = previousStatus === 'purchased';
     const nextItem: ShoppingListItem = {
       ...target,
       status: unchecking ? 'pending' : 'purchased',
     };
 
+    // Optimistic UI: show the checkmark immediately before persisting to BigQuery
+    updateTrip(tripId, (t) => ({
+      ...t,
+      completedAt: unchecking ? undefined : t.completedAt,
+      items: t.items.map((item) => (item.id === itemId ? nextItem : item)),
+    }));
+
+    pendingWritesCountRef.current += 1;
     try {
       await despensaApi.upsertTripItem(tripId, nextItem);
-      if (unchecking && trip?.completedAt) {
+      if (unchecking && previousCompletedAt) {
         await despensaApi.updateTripMeta(tripId, { completedAt: null });
       }
-      updateTrip(tripId, (t) => ({
-        ...t,
-        completedAt: unchecking ? undefined : t.completedAt,
-        items: t.items.map((item) => (item.id === itemId ? nextItem : item)),
-      }));
       showSuccessBanner(
         unchecking ? `${target.name} marcado como pendiente` : `${target.name} marcado como comprado`
       );
     } catch (err) {
+      // Roll back optimistic state if BigQuery persistence fails
+      updateTrip(tripId, (t) => ({
+        ...t,
+        completedAt: previousCompletedAt,
+        items: t.items.map((item) =>
+          item.id === itemId ? { ...item, status: previousStatus } : item
+        ),
+      }));
       showErrorBanner(err instanceof Error ? err.message : 'No se pudo actualizar el estado del artículo.');
+    } finally {
+      pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
+      lastLocalWriteRef.current = Date.now();
     }
   };
 
