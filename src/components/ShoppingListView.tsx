@@ -178,22 +178,34 @@ export function ShoppingListView({
         </button>
 
         <div className="flex items-center gap-2">
-          {(hasUnsavedChanges || isSavingChanges) && (
-            <button
-              type="button"
-              onClick={onSaveChanges}
-              disabled={isSavingChanges}
-              aria-busy={isSavingChanges}
-              className="min-h-[40px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 bg-[#1B6B4A] hover:bg-[#145338] dark:bg-[#22855C] dark:hover:bg-[#1B6B4A] text-white shadow-sm transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed active:scale-[0.98]"
-            >
-              {isSavingChanges ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Save className="w-3.5 h-3.5" aria-hidden="true" />
-              )}
-              <span>{isSavingChanges ? 'Grabando...' : 'Grabar cambios'}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onSaveChanges}
+            disabled={!hasUnsavedChanges || isSavingChanges}
+            aria-busy={isSavingChanges}
+            title={
+              isSavingChanges
+                ? 'Grabando cambios en BigQuery...'
+                : hasUnsavedChanges
+                  ? 'Grabar cambios pendientes en BigQuery'
+                  : 'Sin cambios pendientes por grabar'
+            }
+            className={`min-h-[40px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+              hasUnsavedChanges || isSavingChanges
+                ? 'bg-[#1B6B4A] hover:bg-[#145338] dark:bg-[#22855C] dark:hover:bg-[#1B6B4A] text-white border-transparent shadow-sm active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed'
+                : 'bg-white dark:bg-[#1F2125] text-stone-400 dark:text-zinc-500 border-stone-200 dark:border-[#32363E] cursor-not-allowed'
+            }`}
+          >
+            {isSavingChanges ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Save className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span>{isSavingChanges ? 'Grabando...' : 'Grabar cambios'}</span>
+            {hasUnsavedChanges && !isSavingChanges && (
+              <span aria-hidden="true" className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+            )}
+          </button>
 
           <button
             type="button"
