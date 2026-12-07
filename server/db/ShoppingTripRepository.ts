@@ -351,19 +351,99 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
   ): Promise<void> {
     try {
       const email = userEmail.trim().toLowerCase();
-      await this.runQuery(
-        `DELETE FROM ${this.table('shopping_trip_items')}
-         WHERE trip_id = @tripId`,
-        { tripId }
-      );
+      const now = new Date().toISOString();
+      const tableName = this.table('shopping_trip_items');
 
-      const chunkSize = 8;
-      for (let start = 0; start < items.length; start += chunkSize) {
-        const chunk = items.slice(start, start + chunkSize);
-        await Promise.all(
-          chunk.map((item, idx) => this.upsertItem(email, tripId, item, start + idx))
+      if (items.length === 0) {
+        await this.runQuery(
+          `DELETE FROM ${tableName} WHERE trip_id = @tripId`,
+          { tripId }
         );
+        return;
       }
+
+      const params: Record<string, unknown> = {
+        tripId,
+        userEmail: email,
+        now,
+      };
+      const valueClauses: string[] = [];
+
+      items.forEach((item, idx) => {
+        const rep = toReplacementParams(item.replacement);
+        const nut = toNutritionParams(item.nutrition);
+
+        params[`id_${idx}`] = item.id;
+        params[`masterProductId_${idx}`] = item.masterProductId ?? '';
+        params[`name_${idx}`] = item.name;
+        params[`category_${idx}`] = item.category;
+        params[`formatQuantity_${idx}`] = Number(item.formatQuantity) || 1;
+        params[`unit_${idx}`] = item.unit;
+        params[`quantityToBuy_${idx}`] = Number(item.quantityToBuy) || 1;
+        params[`unitPrice_${idx}`] = Number(item.unitPrice) || 0;
+        params[`estimatedPrice_${idx}`] = Number(item.estimatedPrice) || 0;
+        params[`supermarket_${idx}`] = item.supermarket;
+        params[`status_${idx}`] = item.status;
+        params[`sortOrder_${idx}`] = idx;
+
+        params[`hasReplacement_${idx}`] = rep.hasReplacement;
+        params[`repName_${idx}`] = rep.repName;
+        params[`repFormatQuantity_${idx}`] = rep.repFormatQuantity;
+        params[`repUnit_${idx}`] = rep.repUnit;
+        params[`repMasterProductId_${idx}`] = rep.repMasterProductId;
+        params[`repReason_${idx}`] = rep.repReason;
+
+        params[`hasNutrition_${idx}`] = nut.hasNutrition;
+        params[`nutServingSize_${idx}`] = nut.nutServingSize;
+        params[`nutCalories_${idx}`] = nut.nutCalories;
+        params[`nutTotalFatG_${idx}`] = nut.nutTotalFatG;
+        params[`nutSaturatedFatG_${idx}`] = nut.nutSaturatedFatG;
+        params[`nutSugarsG_${idx}`] = nut.nutSugarsG;
+        params[`nutAddedSugarsG_${idx}`] = nut.nutAddedSugarsG;
+        params[`nutProteinG_${idx}`] = nut.nutProteinG;
+        params[`nutCarbsG_${idx}`] = nut.nutCarbsG;
+        params[`nutSodiumMg_${idx}`] = nut.nutSodiumMg;
+        params[`nutNotes_${idx}`] = nut.nutNotes;
+
+        valueClauses.push(
+          `(@id_${idx}, @tripId, @userEmail, NULLIF(@masterProductId_${idx}, ''), @name_${idx}, @category_${idx}, @formatQuantity_${idx}, @unit_${idx},
+            @quantityToBuy_${idx}, CAST(@unitPrice_${idx} AS NUMERIC), CAST(@estimatedPrice_${idx} AS NUMERIC), @supermarket_${idx}, @status_${idx},
+            IF(@hasReplacement_${idx}, STRUCT(
+              @repName_${idx} AS name,
+              @repFormatQuantity_${idx} AS format_quantity,
+              @repUnit_${idx} AS unit,
+              NULLIF(@repMasterProductId_${idx}, '') AS master_product_id,
+              NULLIF(@repReason_${idx}, '') AS reason
+            ), NULL),
+            IF(@hasNutrition_${idx}, STRUCT(
+              @nutServingSize_${idx} AS serving_size,
+              @nutCalories_${idx} AS calories,
+              @nutTotalFatG_${idx} AS total_fat_g,
+              @nutSaturatedFatG_${idx} AS saturated_fat_g,
+              @nutSugarsG_${idx} AS sugars_g,
+              @nutAddedSugarsG_${idx} AS added_sugars_g,
+              @nutProteinG_${idx} AS protein_g,
+              @nutCarbsG_${idx} AS carbs_g,
+              @nutSodiumMg_${idx} AS sodium_mg,
+              @nutNotes_${idx} AS notes
+            ), NULL),
+            @sortOrder_${idx}, TIMESTAMP(@now))`
+        );
+      });
+
+      const script = `
+        BEGIN TRANSACTION;
+        DELETE FROM ${tableName} WHERE trip_id = @tripId;
+        INSERT INTO ${tableName} (
+          id, trip_id, user_email, master_product_id, name, category, format_quantity, unit,
+          quantity_to_buy, unit_price, estimated_price, supermarket, status, replacement, nutrition, sort_order, updated_at
+        )
+        VALUES
+          ${valueClauses.join(',\n          ')};
+        COMMIT TRANSACTION;
+      `;
+
+      await this.runQuery(script, params);
     } catch (err) {
       throw new BigQueryRepositoryError('No se pudieron actualizar los artículos de la compra en BigQuery.', err);
     }
