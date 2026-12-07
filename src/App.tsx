@@ -155,21 +155,29 @@ export default function App() {
   const [dataLoading, setDataLoading] = useState(false);
 
   const markTripDirty = (tripId: string) => {
+    if (!dirtyTripIdsRef.current.has(tripId)) {
+      const next = new Set(dirtyTripIdsRef.current);
+      next.add(tripId);
+      dirtyTripIdsRef.current = next;
+    }
     setDirtyTripIds((prev) => {
       if (prev.has(tripId)) return prev;
       const next = new Set(prev);
       next.add(tripId);
-      dirtyTripIdsRef.current = next;
       return next;
     });
   };
 
   const clearTripDirty = (tripId: string) => {
+    if (dirtyTripIdsRef.current.has(tripId)) {
+      const next = new Set(dirtyTripIdsRef.current);
+      next.delete(tripId);
+      dirtyTripIdsRef.current = next;
+    }
     setDirtyTripIds((prev) => {
       if (!prev.has(tripId)) return prev;
       const next = new Set(prev);
       next.delete(tripId);
-      dirtyTripIdsRef.current = next;
       return next;
     });
   };
@@ -517,13 +525,16 @@ export default function App() {
   };
 
   const decrementMasterInTrip = (tripId: string, masterId: string) => {
-    let changed = false;
+    const hasItem = shoppingTripsRef.current
+      .find((t) => t.id === tripId)
+      ?.items.some((item) => item.masterProductId === masterId && item.status !== 'replaced');
+    if (!hasItem) return;
+
     updateTrip(tripId, (t) => {
       const target = t.items.find(
         (item) => item.masterProductId === masterId && item.status !== 'replaced'
       );
       if (!target) return t;
-      changed = true;
       if (target.quantityToBuy <= 1) {
         return {
           ...t,
@@ -536,9 +547,7 @@ export default function App() {
         items: t.items.map((item) => (item.id === target.id ? updatedItem : item)),
       };
     });
-    if (changed) {
-      markTripDirty(tripId);
-    }
+    markTripDirty(tripId);
   };
 
   const handleTogglePurchased = async (tripId: string, itemId: string) => {
@@ -678,12 +687,15 @@ export default function App() {
   };
 
   const handleUpdateQuantity = (tripId: string, itemId: string, delta: number) => {
-    let changed = false;
+    const hasItem = shoppingTripsRef.current
+      .find((t) => t.id === tripId)
+      ?.items.some((i) => i.id === itemId);
+    if (!hasItem) return;
+
     updateTrip(tripId, (t) => {
       const target = t.items.find((i) => i.id === itemId);
       if (!target) return t;
       const nextQty = Math.max(0, target.quantityToBuy + delta);
-      changed = true;
       if (nextQty === 0) {
         return {
           ...t,
@@ -696,9 +708,7 @@ export default function App() {
         items: t.items.map((item) => (item.id === itemId ? nextItem : item)),
       };
     });
-    if (changed) {
-      markTripDirty(tripId);
-    }
+    markTripDirty(tripId);
   };
 
   const handleSaveTripChanges = async (tripId: string) => {
