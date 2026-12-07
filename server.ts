@@ -1027,25 +1027,28 @@ async function startServer() {
 
       const response = await ai.models.generateContent({
         model: getModelName(isVertex),
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: cleanBase64,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: safeMime,
+                  data: cleanBase64,
+                },
               },
-            },
-            {
-              text: `${modeInstruction}
+              {
+                text: `${modeInstruction}
 Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
 Responde en español siguiendo estrictamente el esquema JSON.
 - Para "category" usa únicamente: Lácteos, Despensa, Frutas y Verduras, Carnes y Proteínas, Panadería, Bebidas, Congelados, Limpieza y Hogar, Otros.
 - Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.
 - Si es un producto no comestible (ej. detergente), marca isFood: false y deja los valores nutricionales en 0.
 - Si la imagen muestra una etiqueta de precio, usa exactamente ese valor en "estimatedPrice" y marca "priceDetectedInImage": true. Si no se ve precio, estima un precio de referencia realista en ${safeCurrency} y marca "priceDetectedInImage": false.`,
-            },
-          ],
-        },
+              },
+            ],
+          },
+        ],
         config: {
           responseMimeType: 'application/json',
           ...(isVertex ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
