@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+coverage/
+.git/
+.aistudio/
+.env*
+!.env.example
+.auth-store.json
+*.log
+.DS_Store

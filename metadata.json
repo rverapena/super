@@ -1,0 +1,6 @@
+{
+  "name": "Despensa — Lista de Compras y Nutrición",
+  "description": "Aplicación móvil para gestionar la lista maestra de víveres con búsqueda en supermercados locales, escaneo por cámara e información nutricional simple, y confeccionar tu lista de compras diaria.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
