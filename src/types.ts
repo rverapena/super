@@ -76,6 +76,7 @@ export interface ShoppingTrip {
 }
 
 export interface ScannedReceiptItem {
+  rawText?: string;
   receiptName: string;
   matchedItemId: string;
   quantity: number;

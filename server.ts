@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, MediaResolution, ThinkingLevel, Type } from '@google/genai';
 import { BigQueryRepositoryError } from './server/db/BaseBigQueryRepository.ts';
 import { MasterProductRepository } from './server/db/MasterProductRepository.ts';
 import { ShoppingTripRepository } from './server/db/ShoppingTripRepository.ts';
@@ -406,6 +406,13 @@ function getAiClient(): { ai: GoogleGenAI; isVertex: boolean } {
 function getModelName(isVertex: boolean): string {
   if (isVertex) {
     return process.env.VERTEX_MODEL?.trim() || 'gemini-2.5-flash';
+  }
+  return MODEL_NAME;
+}
+
+function getReceiptModelName(isVertex: boolean): string {
+  if (isVertex) {
+    return process.env.VERTEX_RECEIPT_MODEL?.trim() || 'gemini-2.5-pro';
   }
   return MODEL_NAME;
 }
@@ -1305,6 +1312,9 @@ Responde en español siguiendo estrictamente el esquema JSON.
   });
 
   // 2b. Multimodal receipt / boleta scanner to reconcile prices and purchased items
+  // Two-step pipeline:
+  //   Step 1: Pure OCR on the receipt image (no shopping list prices/names to avoid anchoring bias).
+  //   Step 2: Text-only 1-to-1 product matching against existingItems (names only, no prices).
   app.post('/api/scan-receipt', requireAuth, async (req: Request, res: Response) => {
     try {
       const {
@@ -1329,138 +1339,200 @@ Responde en español siguiendo estrictamente el esquema JSON.
       const safeExisting = Array.isArray(existingItems)
         ? existingItems
             .slice(0, 120)
-            .filter((item): item is { id: string; name: string; quantityToBuy?: number; unitPrice?: number } =>
+            .filter((item): item is { id: string; name: string } =>
               Boolean(item && typeof item.id === 'string' && typeof item.name === 'string')
             )
             .map((item) => ({
               id: item.id,
               name: sanitizePromptText(item.name, '', 120),
-              quantityToBuy: Number(item.quantityToBuy) || 1,
-              unitPrice: Number(item.unitPrice) || 0,
             }))
+            .filter((item) => item.name.length > 0)
         : [];
       const validIds = new Set(safeExisting.map((item) => item.id));
-      const existingById = new Map(safeExisting.map((item) => [item.id, item]));
-
-      const existingListContext =
-        safeExisting.length > 0
-          ? `Lista de compra actual para emparejar (usa exactamente el campo "id" en "matchedItemId" cuando un ítem de la boleta corresponda al mismo producto; si no corresponde a ninguno, deja "matchedItemId" vacío ""):\n${safeExisting
-              .map((i) => `- id="${i.id}" | ${i.name} (cant: ${i.quantityToBuy}, precio est: ${i.unitPrice})`)
-              .join('\n')}`
-          : 'No hay artículos previos en la lista; deja "matchedItemId" vacío "" para todos.';
 
       const currencyRule = zeroDecimal
-        ? `0. FORMATO DE MONEDA (${safeCurrency} - MUY IMPORTANTE): En ${safeLocation} los precios NO tienen decimales. El punto (.) y la coma (,) en los precios de la boleta son SEPARADORES DE MILES, NUNCA punto decimal (solo los pesos en kg llevan decimales, ej: "1,602 kg"). Convierte TODOS los montos monetarios (receiptTotal, unitPrice, totalPrice, discount) a números ENTEROS exactos sin separadores de miles. Ejemplos obligatorios: "$84.000" -> 84000 (NUNCA 84 ni 84.000); "$2.490" -> 2490 (NUNCA 2.49 ni 2); "$1.290" -> 1290; "$15.990" -> 15990; "$590" -> 590.`
+        ? `0. FORMATO DE MONEDA (${safeCurrency} - MUY IMPORTANTE): En ${safeLocation} los precios NO tienen decimales. El punto (.) y la coma (,) en los precios de la boleta son SEPARADORES DE MILES, NUNCA punto decimal (solo los pesos en kg llevan decimales, ej: "1.384 KG" o "0,821 kg"). Convierte TODOS los montos monetarios (receiptTotal, unitPrice, totalPrice, discount) a números ENTEROS exactos sin separadores de miles. Ejemplos: "$84.000" -> 84000; "$10.643" -> 10643; "$6.000" -> 6000; "$2.490" -> 2490; "$590" -> 590.`
         : `0. FORMATO DE MONEDA (${safeCurrency}): Devuelve TODOS los montos monetarios (receiptTotal, unitPrice, totalPrice, discount) como números JSON puros sin separador de miles (ej: 12500.50, nunca 12.500,50).`;
 
       const { ai, isVertex } = getAiClient();
-      const response = await ai.models.generateContent({
-        model: getModelName(isVertex),
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType: safeMime,
-                  data: cleanBase64,
-                },
-              },
-              {
-                text: `El usuario subió la foto de una boleta o ticket de supermercado.
-Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
-Extrae cada línea de producto comprada en la boleta (ignora subtotales, propinas, vueltos, acumulación de puntos o líneas de pago).
-REGLAS CRÍTICAS DE PRECIOS Y CANTIDADES:
-${currencyRule}
-1. "totalPrice" DEBE ser el Total Línea NETO final pagado por esa línea después de restar cualquier descuento (ej: si dice Precio Unitario 1.350, Cant 2, Descuento -$700, Total Línea 2.000 -> totalPrice=2000, discount=700, quantity=2, unitPrice=1000).
-2. "discount" es el monto del descuento aplicado a esa línea en positivo (ej: 700 para -$700, 500 para -$500, 0 si no tiene descuento).
-3. Productos PESABLES (ej: "1,602 kg", "0,858 kg", "0,868 kg"): NO redondees el peso como cantidad de unidades. Pon siempre "quantity": 1, "formatQuantity": <peso exacto, ej 1.602>, "unit": "kg", "unitPrice": <Total Línea neto>, "totalPrice": <Total Línea neto>.
-4. Productos por UNIDAD con múltiples unidades (ej: 2, 4, 12): pon "quantity" exacto, "totalPrice": <Total Línea neto>, y "unitPrice": totalPrice / quantity.
-5. Verifica que la suma de todos los "totalPrice" coincida con "receiptTotal".
-- Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
-- Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.
 
-${existingListContext}`,
-              },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          ...(isVertex ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              supermarket: { type: Type.STRING, description: 'Nombre del supermercado detectado en la boleta.' },
-              receiptTotal: {
-                type: moneySchemaType,
-                description: zeroDecimal
-                  ? `Total final pagado en la boleta como entero en ${safeCurrency} sin separadores de miles (ej: 84000 para $84.000).`
-                  : 'Total final pagado en la boleta.',
-              },
-              items: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    receiptName: { type: Type.STRING, description: 'Nombre legible del producto en la boleta.' },
-                    matchedItemId: { type: Type.STRING, description: 'ID exacto del artículo emparejado de la lista, o vacío "".' },
-                    quantity: { type: Type.NUMBER, description: 'Cantidad entera de paquetes/unidades (para pesables en kg/g usar siempre 1).' },
-                    unitPrice: {
-                      type: moneySchemaType,
-                      description: zeroDecimal
-                        ? `Precio unitario neto pagado como entero en ${safeCurrency} sin separadores de miles (ej: 2490 para $2.490).`
-                        : 'Precio unitario neto pagado (totalPrice / quantity).',
-                    },
-                    totalPrice: {
-                      type: moneySchemaType,
-                      description: zeroDecimal
-                        ? `Total línea neto final pagado como entero en ${safeCurrency} sin separadores de miles (ej: 2490 para $2.490).`
-                        : 'Total línea neto final pagado (después de descuentos).',
-                    },
-                    discount: {
-                      type: moneySchemaType,
-                      description: zeroDecimal
-                        ? `Monto positivo del descuento aplicado en esta línea como entero en ${safeCurrency} sin separadores de miles (0 si no hay).`
-                        : 'Monto positivo del descuento aplicado en esta línea (0 si no hay).',
-                    },
-                    category: { type: Type.STRING, description: 'Categoría del producto.' },
-                    formatQuantity: { type: Type.NUMBER, description: 'Cantidad de formato (ej. 1, 500).' },
-                    unit: { type: Type.STRING, description: 'Unidad de medida: un, g, kg, ml, L, pack, doc.' },
-                  },
-                  required: ['receiptName', 'matchedItemId', 'quantity', 'unitPrice', 'totalPrice', 'category', 'formatQuantity', 'unit'],
-                },
+      const ocrPrompt = `Eres un experto en OCR contable de boletas y tickets de supermercado.
+Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
+Lee la boleta ESTRICTAMENTE de arriba hacia abajo, línea por línea, respetando con máxima precisión la alineación horizontal entre cada descripción (columna izquierda) y su monto (columna derecha), incluso si la foto está levemente inclinada o en perspectiva.
+NUNCA mezcles el nombre de una fila con el precio de otra fila.
+
+Extrae cada producto comprado (ignora encabezados, RUT, fecha, subtotales, IVA, propinas, vueltos, acumulación de puntos o líneas de medio de pago).
+
+FORMATO HABITUAL DE BOLETAS DE SUPERMERCADO (MUY IMPORTANTE):
+- Ítem con múltiples unidades (bloque de 2 líneas):
+  Línea 1: "CODIGO: 7809611720474"
+  Línea 2: "2X3.000      FILETITO POL        $  6.000"
+  -> rawText: "2X3.000 FILETITO POL $ 6.000", receiptName: "FILETITO POL", quantity: 2, unitPrice: 3000, totalPrice: 6000.
+  Otro ejemplo: "4X5.690  TR PAVO MAR  $ 22.760" -> quantity: 4, unitPrice: 5690, totalPrice: 22760.
+- Ítem pesable (bloque de 2 líneas, el peso suele aparecer DEBAJO del producto y precio):
+  Línea 1: "2091670000009 COSTILLAR          $ 10.643"
+  Línea 2: "x 1.384 KG"
+  -> rawText: "COSTILLAR $ 10.643 | x 1.384 KG", receiptName: "COSTILLAR", quantity: 1, formatQuantity: 1.384, unit: "kg", unitPrice: 10643, totalPrice: 10643.
+  NO redondees el peso como quantity; para pesables en kg/g usa siempre quantity: 1.
+- Ítem de 1 unidad (1 línea):
+  "0400007226968 ATUN MEDALL.       $  8.190"
+  -> rawText: "ATUN MEDALL. $ 8.190", receiptName: "ATUN MEDALL.", quantity: 1, unitPrice: 8190, totalPrice: 8190.
+- Descuentos: Si debajo de un producto aparece una línea de descuento/ahorro (ej: "-$700" o "DESC -500"), réstalo al totalPrice de ese producto, registra el monto positivo en "discount" (ej: 700), y calcula unitPrice = totalPrice / quantity.
+
+REGLAS CRÍTICAS:
+${currencyRule}
+1. Primero llena "rawText" transcribiendo literalmente el texto del producto y su precio en esa misma fila de la boleta (y la línea de peso/descuento si aplica). Esto asegura que el nombre y el precio correspondan a la misma fila.
+2. En "receiptName" pon el nombre del producto tal como aparece en la boleta (puedes limpiar códigos de barra, pero NO inventes ni cambies el producto).
+3. Verifica aritméticamente cada fila: quantity * unitPrice debe coincidir con totalPrice (neto tras descuento).
+4. Verifica que la suma de todos los "totalPrice" coincida con "receiptTotal" (si el total final es visible en la foto).
+5. Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
+6. Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.`;
+
+      const ocrRequestContents = [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: safeMime,
+                data: cleanBase64,
               },
             },
-            required: ['supermarket', 'receiptTotal', 'items'],
+            { text: ocrPrompt },
+          ],
+        },
+      ];
+
+      const ocrResponseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          supermarket: { type: Type.STRING, description: 'Nombre del supermercado detectado en la boleta.' },
+          receiptTotal: {
+            type: moneySchemaType,
+            description: zeroDecimal
+              ? `Total final pagado en la boleta como entero en ${safeCurrency} sin separadores de miles (ej: 84000 para $84.000).`
+              : 'Total final pagado en la boleta.',
+          },
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                rawText: {
+                  type: Type.STRING,
+                  description: 'Transcripción literal de la línea/bloque de esta fila en la boleta (incluyendo NxPrecio, nombre, $ precio y peso/descuento si existe).',
+                },
+                receiptName: { type: Type.STRING, description: 'Nombre del producto leído en la boleta sin código de barras.' },
+                quantity: { type: Type.NUMBER, description: 'Cantidad entera de unidades/paquetes (para pesables en kg/g usar siempre 1).' },
+                unitPrice: {
+                  type: moneySchemaType,
+                  description: zeroDecimal
+                    ? `Precio unitario neto pagado como entero en ${safeCurrency} sin separadores de miles (ej: 3000 para $3.000).`
+                    : 'Precio unitario neto pagado (totalPrice / quantity).',
+                },
+                totalPrice: {
+                  type: moneySchemaType,
+                  description: zeroDecimal
+                    ? `Total línea neto final pagado como entero en ${safeCurrency} sin separadores de miles (ej: 6000 para $6.000).`
+                    : 'Total línea neto final pagado (después de descuentos).',
+                },
+                discount: {
+                  type: moneySchemaType,
+                  description: zeroDecimal
+                    ? `Monto positivo del descuento aplicado en esta línea como entero en ${safeCurrency} (0 si no hay).`
+                    : 'Monto positivo del descuento aplicado en esta línea (0 si no hay).',
+                },
+                category: { type: Type.STRING, description: 'Categoría del producto.' },
+                formatQuantity: { type: Type.NUMBER, description: 'Cantidad de formato o peso exacto si es pesable (ej. 1, 1.384, 500).' },
+                unit: { type: Type.STRING, description: 'Unidad de medida: un, g, kg, ml, L, pack, doc.' },
+              },
+              required: ['rawText', 'receiptName', 'quantity', 'unitPrice', 'totalPrice', 'category', 'formatQuantity', 'unit'],
+            },
           },
         },
-      });
+        required: ['supermarket', 'receiptTotal', 'items'],
+      };
 
-      const parsed = extractJsonBlock(response.text ?? '{}') as Record<string, unknown>;
+      const receiptModel = getReceiptModelName(isVertex);
+      let ocrResponse;
+      try {
+        ocrResponse = await ai.models.generateContent({
+          model: receiptModel,
+          contents: ocrRequestContents,
+          config: {
+            temperature: 0,
+            mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+            responseMimeType: 'application/json',
+            thinkingConfig: isVertex ? { thinkingBudget: 2048 } : { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseSchema: ocrResponseSchema,
+          },
+        });
+      } catch (primaryErr) {
+        const fallbackModel = getModelName(isVertex);
+        if (receiptModel !== fallbackModel) {
+          console.warn(`[Receipt OCR] Primary model ${receiptModel} failed, falling back to ${fallbackModel}:`, primaryErr);
+          ocrResponse = await ai.models.generateContent({
+            model: fallbackModel,
+            contents: ocrRequestContents,
+            config: {
+              temperature: 0,
+              mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+              responseMimeType: 'application/json',
+              thinkingConfig: isVertex ? { thinkingBudget: 2048 } : { thinkingLevel: ThinkingLevel.MEDIUM },
+              responseSchema: ocrResponseSchema,
+            },
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      const parsed = extractJsonBlock(ocrResponse.text ?? '{}') as Record<string, unknown>;
       const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
       let receiptTotal = Math.max(0, parseMoneyAmount(parsed.receiptTotal, zeroDecimal) ?? 0);
       let items = rawItems
         .map((raw): Record<string, unknown> => (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}))
         .filter((raw) => typeof raw.receiptName === 'string' && raw.receiptName.trim())
         .map((raw) => {
+          const rawText = typeof raw.rawText === 'string' ? raw.rawText.trim() : '';
           const unit = normalizeUnit(raw.unit);
           const isWeighted = unit === 'kg' || unit === 'g';
-          const quantity = isWeighted ? 1 : Math.max(1, Math.round(toOptionalNumber(raw.quantity) ?? 1));
+          let quantity = isWeighted ? 1 : Math.max(1, Math.round(toOptionalNumber(raw.quantity) ?? 1));
           const discount = Math.max(0, parseMoneyAmount(raw.discount, zeroDecimal) ?? 0);
           const totalPrice = Math.max(0, parseMoneyAmount(raw.totalPrice, zeroDecimal) ?? 0);
           const rawUnitPrice = parseMoneyAmount(raw.unitPrice, zeroDecimal);
+
+          // Cross-check multi-unit prefix like "2X3.000" or "4X5.690" inside rawText
+          if (!isWeighted && rawText && totalPrice > 0) {
+            const multiMatch = rawText.match(/(?:^|\s)(\d{1,3})\s*[xX×]\s*\$?\s*([\d.,]+)/);
+            if (multiMatch) {
+              const prefixQty = parseInt(multiMatch[1], 10);
+              const prefixUnit = parseMoneyAmount(multiMatch[2], zeroDecimal);
+              if (
+                Number.isFinite(prefixQty) &&
+                prefixQty > 1 &&
+                prefixUnit !== null &&
+                prefixUnit > 0 &&
+                Math.abs(prefixQty * prefixUnit - (totalPrice + discount)) <= Math.max(5, totalPrice * 0.01)
+              ) {
+                quantity = prefixQty;
+              }
+            }
+          }
+
           const unitPrice =
             totalPrice > 0
-              ? Math.round((totalPrice / quantity) * 100) / 100
+              ? zeroDecimal
+                ? Math.round(totalPrice / quantity)
+                : Math.round((totalPrice / quantity) * 100) / 100
               : rawUnitPrice !== null && rawUnitPrice >= 0
                 ? rawUnitPrice
                 : 0;
-          const candidateId = typeof raw.matchedItemId === 'string' ? raw.matchedItemId.trim() : '';
 
           return {
+            rawText: rawText || undefined,
             receiptName: String(raw.receiptName).trim(),
-            matchedItemId: validIds.has(candidateId) ? candidateId : '',
+            matchedItemId: '',
             quantity,
             unitPrice,
             totalPrice: totalPrice > 0 ? totalPrice : unitPrice * quantity,
@@ -1484,17 +1556,6 @@ ${existingListContext}`,
               (i.discount > 0 && !Number.isInteger(i.discount))
           );
 
-        const matchedRatios = items
-          .map((i) => {
-            const existing = i.matchedItemId ? existingById.get(i.matchedItemId) : undefined;
-            if (!existing || existing.unitPrice < 500 || i.unitPrice <= 0) return null;
-            return existing.unitPrice / i.unitPrice;
-          })
-          .filter((r): r is number => r !== null)
-          .sort((a, b) => a - b);
-        const medianMatchedRatio =
-          matchedRatios.length > 0 ? matchedRatios[Math.floor(matchedRatios.length / 2)] : 0;
-
         const avgItemTotal =
           nonZeroTotals.length > 0
             ? nonZeroTotals.reduce((acc, v) => acc + v, 0) / nonZeroTotals.length
@@ -1502,7 +1563,6 @@ ${existingListContext}`,
 
         const looksDividedByThousand =
           (hasFractionalMoney && maxMoney < 1000) ||
-          (medianMatchedRatio >= 100 && receiptTotal < 500) ||
           (items.length >= 2 &&
             receiptTotal > 0 &&
             receiptTotal < 500 &&
@@ -1516,9 +1576,7 @@ ${existingListContext}`,
             const scaledTotal = Math.round(i.totalPrice * 1000);
             const scaledDiscount = Math.round(i.discount * 1000);
             const scaledUnit =
-              scaledTotal > 0
-                ? Math.round((scaledTotal / i.quantity) * 100) / 100
-                : Math.round(i.unitPrice * 1000);
+              scaledTotal > 0 ? Math.round(scaledTotal / i.quantity) : Math.round(i.unitPrice * 1000);
             return {
               ...i,
               totalPrice: scaledTotal,
@@ -1528,6 +1586,65 @@ ${existingListContext}`,
           });
         } else {
           receiptTotal = Math.round(receiptTotal);
+        }
+      }
+
+      // Step 2: Bias-free 1-to-1 matching by product name only (never send prices)
+      if (safeExisting.length > 0 && items.length > 0) {
+        try {
+          const matchPrompt = `Empareja cada ítem leído de una boleta de supermercado con el artículo correspondiente de la lista de compras del usuario.
+REGLAS ESTRICTAS:
+1. Empareja ÚNICAMENTE por coincidencia semántica del nombre del producto (considerando abreviaciones típicas de boletas chilenas, ej: "FILETITO POL" = "Filetito de pollo", "TOALLA PAP" = "Toalla de papel", "TR PAVO MAR" = "Trutro de pavo", "LECHUGA ESPA" = "Lechuga española").
+2. Si un ítem de la boleta NO corresponde claramente a ningún artículo de la lista, deja "matchedItemId" vacío "".
+3. Emparejamiento 1 a 1: NO asignes el mismo "matchedItemId" a dos ítems distintos de la boleta.
+
+Lista de compras del usuario:
+${safeExisting.map((e) => `- id="${e.id}" | ${e.name}`).join('\n')}
+
+Ítems leídos de la boleta:
+${items.map((it, idx) => `- index=${idx} | ${it.receiptName}`).join('\n')}`;
+
+          const matchResponse = await ai.models.generateContent({
+            model: getModelName(isVertex),
+            contents: matchPrompt,
+            config: {
+              temperature: 0,
+              responseMimeType: 'application/json',
+              thinkingConfig: isVertex ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW },
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  matches: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        index: { type: Type.INTEGER, description: 'Índice del ítem de la boleta.' },
+                        matchedItemId: { type: Type.STRING, description: 'ID exacto de la lista o "".' },
+                      },
+                      required: ['index', 'matchedItemId'],
+                    },
+                  },
+                },
+                required: ['matches'],
+              },
+            },
+          });
+
+          const parsedMatches = extractJsonBlock(matchResponse.text ?? '{}') as {
+            matches?: Array<{ index?: unknown; matchedItemId?: unknown }>;
+          };
+          const usedIds = new Set<string>();
+          for (const entry of Array.isArray(parsedMatches.matches) ? parsedMatches.matches : []) {
+            const idx = typeof entry.index === 'number' ? Math.round(entry.index) : -1;
+            const candidateId = typeof entry.matchedItemId === 'string' ? entry.matchedItemId.trim() : '';
+            if (idx >= 0 && idx < items.length && candidateId && validIds.has(candidateId) && !usedIds.has(candidateId)) {
+              items[idx].matchedItemId = candidateId;
+              usedIds.add(candidateId);
+            }
+          }
+        } catch (matchErr) {
+          console.warn('[Receipt Match] Name matching step failed, returning unmatched items:', matchErr);
         }
       }
 

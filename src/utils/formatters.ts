@@ -190,3 +190,44 @@ export async function compressImageFile(
     reader.readAsDataURL(file);
   });
 }
+
+/**
+ * Compresses a receipt/boleta photo while preserving enough horizontal resolution
+ * for tall, narrow supermarket tickets so thermal print columns stay legible.
+ */
+export async function compressReceiptImageFile(
+  file: Blob,
+  maxWidth = 1400,
+  maxHeight = 3200,
+  quality = 0.88
+): Promise<{ base64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('El archivo seleccionado no es una imagen válida.'));
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / img.width, maxHeight / img.height);
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('No se pudo procesar la imagen en este dispositivo.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const fullDataUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve({
+          base64: fullDataUrl.split(',')[1] ?? '',
+          mimeType: 'image/jpeg',
+        });
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}

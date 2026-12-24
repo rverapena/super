@@ -19,7 +19,7 @@ import type {
   UnitOfMeasure,
 } from '../types';
 import { scanReceiptImage } from '../services/api';
-import { compressImageFile, createId, formatCurrency } from '../utils/formatters';
+import { compressReceiptImageFile, createId, formatCurrency } from '../utils/formatters';
 import { resolveProductCategory } from '../utils/categories';
 
 interface EditableReceiptLine extends ScannedReceiptItem {
@@ -125,7 +125,7 @@ export function ReceiptSheet({
     setError(null);
     setStatusMessage(null);
     try {
-      const { base64, mimeType } = await compressImageFile(blob, 1400, 0.82);
+      const { base64, mimeType } = await compressReceiptImageFile(blob, 1400, 3200, 0.88);
       const dataUrl = `data:${mimeType};base64,${base64}`;
       setActiveImage(dataUrl);
       setLines(null);
@@ -232,9 +232,20 @@ export function ReceiptSheet({
   };
 
   const updateLine = (key: string, patch: Partial<EditableReceiptLine>) => {
-    setLines((prev) =>
-      prev ? prev.map((line) => (line.key === key ? { ...line, ...patch } : line)) : prev
-    );
+    setLines((prev) => {
+      if (!prev) return prev;
+      const nextMatchedId = typeof patch.matchedItemId === 'string' ? patch.matchedItemId : undefined;
+      return prev.map((line) => {
+        if (line.key === key) {
+          return { ...line, ...patch };
+        }
+        // Keep 1-to-1 matching: if another line held this matchedItemId, detach it
+        if (nextMatchedId && line.matchedItemId === nextMatchedId) {
+          return { ...line, matchedItemId: '' };
+        }
+        return line;
+      });
+    });
   };
 
   const handleApplyCorrections = async () => {
@@ -248,7 +259,7 @@ export function ReceiptSheet({
       const newItems: ShoppingListItem[] = [];
 
       for (const line of included) {
-        if (line.matchedItemId) {
+        if (line.matchedItemId && !updatesById.has(line.matchedItemId)) {
           updatesById.set(line.matchedItemId, line);
         } else {
           newItems.push({
@@ -587,6 +598,15 @@ export function ReceiptSheet({
                           className="w-full h-9 px-2.5 rounded-lg border border-stone-200 dark:border-[#3A3F49] bg-white dark:bg-[#1F2125] text-xs font-semibold text-stone-900 dark:text-zinc-100 focus:outline-none focus:border-[#1B6B4A]"
                         />
 
+                        {line.rawText && (
+                          <p
+                            className="text-[11px] font-mono text-stone-500 dark:text-zinc-400 truncate"
+                            title={line.rawText}
+                          >
+                            Boleta: {line.rawText}
+                          </p>
+                        )}
+
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                           <select
                             value={line.matchedItemId}
@@ -649,14 +669,21 @@ export function ReceiptSheet({
                             )}
                           </div>
 
-                          {matchedItem && (
-                            <span className="text-stone-500 dark:text-zinc-400 font-mono tabular-nums">
-                              Lista: {formatCurrency(matchedItem.unitPrice, currency)} → Boleta:{' '}
-                              <span className="font-semibold text-[#1B6B4A] dark:text-[#4CD49A]">
-                                {formatCurrency(line.unitPrice, currency)}
+                          <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                            {line.quantity > 1 && (
+                              <span className="text-stone-600 dark:text-zinc-300 font-semibold">
+                                Subtotal: {formatCurrency(line.quantity * line.unitPrice, currency)}
                               </span>
-                            </span>
-                          )}
+                            )}
+                            {matchedItem && (
+                              <span className="text-stone-500 dark:text-zinc-400">
+                                Lista: {formatCurrency(matchedItem.unitPrice, currency)} → Boleta:{' '}
+                                <span className="font-semibold text-[#1B6B4A] dark:text-[#4CD49A]">
+                                  {formatCurrency(line.unitPrice, currency)}
+                                </span>
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
