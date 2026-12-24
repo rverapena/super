@@ -1,4 +1,5 @@
 export type ProductCategory =
+  | 'Frutas y verduras'
   | 'Carnes'
   | 'Lácteos'
   | 'Aseo del hogar'
@@ -120,6 +121,7 @@ export interface ScannedProductDraft {
 }
 
 export const PRODUCT_CATEGORIES: ProductCategory[] = [
+  'Frutas y verduras',
   'Carnes',
   'Lácteos',
   'Aseo del hogar',

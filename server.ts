@@ -473,6 +473,7 @@ function extractJsonBlock(rawText: string): unknown {
 }
 
 const VALID_CATEGORIES = [
+  'Frutas y verduras',
   'Carnes',
   'Lácteos',
   'Aseo del hogar',
@@ -520,7 +521,15 @@ function normalizeCategory(category: unknown): string {
   if (normalized.includes('lacteo')) return 'Lácteos';
   if (normalized.includes('bebida')) return 'Bebidas';
   if (normalized.includes('panaderia') || normalized === 'pan') return 'Panadería';
-  if (normalized === 'frutas y verduras' || normalized === 'congelados' || normalized === 'otros') {
+  if (
+    normalized === 'frutas y verduras' ||
+    normalized.includes('fruta') ||
+    normalized.includes('verdura') ||
+    normalized.includes('vegetal')
+  ) {
+    return 'Frutas y verduras';
+  }
+  if (normalized === 'congelados' || normalized === 'otros') {
     return 'Otros';
   }
   return 'Abarrotes';
@@ -1108,7 +1117,7 @@ Responde ÚNICAMENTE con un bloque JSON válido con esta estructura exacta (sin 
   "products": [
     {
       "name": "Nombre completo del producto con marca y formato",
-      "category": "Una de: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros",
+      "category": "Una de: Frutas y verduras, Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros",
       "formatQuantity": 1,
       "unit": "Una de: un, g, kg, ml, L, pack, doc",
       "estimatedPrice": 2000,
@@ -1236,7 +1245,7 @@ Responde ÚNICAMENTE con un bloque JSON válido con esta estructura exacta (sin 
                 text: `${modeInstruction}
 Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
 Responde en español siguiendo estrictamente el esquema JSON.
-- Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
+- Para "category" usa únicamente: Frutas y verduras, Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
 - Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.
 - Si es un producto no comestible (ej. detergente), marca isFood: false y deja los valores nutricionales en 0.
 - Si la imagen muestra una etiqueta de precio, usa exactamente ese valor en "estimatedPrice" y marca "priceDetectedInImage": true. Si no se ve precio, estima un precio de referencia realista en ${safeCurrency} y marca "priceDetectedInImage": false.${zeroDecimal ? `\n- En ${safeCurrency} los precios son ENTEROS sin decimales y el punto (.) es separador de miles (ej: "$2.490" -> 2490, NUNCA 2.49 ni 2).` : ''}`,
@@ -1385,7 +1394,7 @@ ${currencyRule}
 2. En "receiptName" pon el nombre del producto tal como aparece en la boleta (puedes limpiar códigos de barra, pero NO inventes ni cambies el producto).
 3. Verifica aritméticamente cada fila: quantity * unitPrice debe coincidir con totalPrice (neto tras descuento).
 4. Verifica que la suma de todos los "totalPrice" coincida con "receiptTotal" (si el total final es visible en la foto).
-5. Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
+5. Para "category" usa únicamente: Frutas y verduras, Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
 6. Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.`;
 
       const ocrRequestContents = [

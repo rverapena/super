@@ -253,7 +253,10 @@ export class SupermarketSearchService {
     if (/arroz|fideo|pasta|aceite|az[uú]car|sal |harina|at[uú]n|conserva|salsa|galleta|cereal|legumbre|lenteja|poroto|garbanzo|mermelada|aceituna|mayonesa|ketchup|mostaza/.test(lower)) {
       return 'Abarrotes';
     }
-    if (/manzana|pl[aá]tano|palta|tomate|cebolla|lechuga|papa|lim[oó]n|fruta|verdura|acelga|durazno|apio|congelad|helado|nugget|pizza/.test(lower)) {
+    if (/manzana|pl[aá]tano|palta|tomate|cebolla|lechuga|papa|lim[oó]n|fruta|verdura|acelga|durazno|apio|zanahoria|choclo|piment[oó]n|ajo|cilantro|perejil|naranja|pera|uva|frutilla|ar[aá]ndano|espinaca|br[oó]coli|pepino|zapallo/.test(lower)) {
+      return 'Frutas y verduras';
+    }
+    if (/congelad|helado|nugget|pizza/.test(lower)) {
       return 'Otros';
     }
     return 'Abarrotes';

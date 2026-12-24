@@ -63,9 +63,13 @@ export function resolveProductCategory(
   }
   if (
     normalized === 'frutas y verduras' ||
-    normalized === 'congelados' ||
-    normalized === 'otros'
+    normalized.includes('fruta') ||
+    normalized.includes('verdura') ||
+    normalized.includes('vegetal')
   ) {
+    return 'Frutas y verduras';
+  }
+  if (normalized === 'congelados' || normalized === 'otros') {
     return 'Otros';
   }
 
@@ -76,6 +80,10 @@ export const CATEGORY_ACCENT: Record<
   ProductCategory,
   { dot: string; badge: string }
 > = {
+  'Frutas y verduras': {
+    dot: 'bg-lime-500 dark:bg-lime-400',
+    badge: 'bg-lime-50 text-lime-800 dark:bg-lime-950/40 dark:text-lime-300',
+  },
   Carnes: {
     dot: 'bg-rose-500 dark:bg-rose-400',
     badge: 'bg-rose-50 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300',
