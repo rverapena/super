@@ -853,12 +853,12 @@ export function ShoppingListView({
                         return (
                           <article
                             key={item.id}
-                            className={`p-3.5 sm:p-4 transition-colors ${
+                            className={`p-3.5 sm:p-4 border-l-[3px] transition-colors ${
                               isPurchased
-                                ? 'bg-stone-50/70 dark:bg-[#1B1D21]'
+                                ? 'bg-[#EBF5F0]/55 dark:bg-[#14261E]/75 border-l-[#1B6B4A] dark:border-l-[#34D399]'
                                 : isReplaced
-                                  ? 'bg-amber-50/35 dark:bg-amber-950/20'
-                                  : 'bg-white dark:bg-[#1F2125]'
+                                  ? 'bg-amber-50/40 dark:bg-amber-950/20 border-l-amber-600 dark:border-l-amber-400'
+                                  : 'bg-white dark:bg-[#1F2125] border-l-transparent'
                             }`}
                           >
                             <div className="flex items-start gap-2.5 sm:gap-3">
@@ -911,15 +911,28 @@ export function ShoppingListView({
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-start justify-between gap-2">
                                   <div className="min-w-0">
-                                    <h3
-                                      className={`text-[15px] font-semibold leading-snug ${
-                                        isPurchased
-                                          ? 'line-through text-stone-500 dark:text-zinc-500'
-                                          : 'text-stone-900 dark:text-zinc-100'
-                                      }`}
-                                    >
-                                      {activeTitle}
-                                    </h3>
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                      <h3
+                                        className={`text-[15px] font-semibold leading-snug ${
+                                          isPurchased
+                                            ? 'text-stone-900 dark:text-zinc-50'
+                                            : 'text-stone-900 dark:text-zinc-100'
+                                        }`}
+                                      >
+                                        {activeTitle}
+                                      </h3>
+                                      {isPurchased && (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#1B6B4A]/12 dark:bg-[#10B981]/20 text-[#145338] dark:text-[#6EE7B7] border border-[#1B6B4A]/25 dark:border-[#34D399]/35">
+                                          <Check className="w-3 h-3 stroke-[2.75]" />
+                                          Comprado
+                                        </span>
+                                      )}
+                                      {isReplaced && (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100/80 dark:bg-amber-900/40 text-amber-900 dark:text-amber-300 border border-amber-300/70 dark:border-amber-700/60">
+                                          Reemplazado
+                                        </span>
+                                      )}
+                                    </div>
 
                                     {/* Replacement provenance */}
                                     {isReplaced && item.replacement && (
@@ -933,28 +946,24 @@ export function ShoppingListView({
                                     )}
 
                                     {/* Clean unboxed metadata */}
-                                    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-stone-500 dark:text-zinc-400">
-                                      <span className="font-medium text-stone-700 dark:text-zinc-300">
+                                    <div
+                                      className={`mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs ${
+                                        isPurchased
+                                          ? 'text-stone-600 dark:text-zinc-300'
+                                          : 'text-stone-500 dark:text-zinc-400'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`font-medium ${
+                                          isPurchased
+                                            ? 'text-stone-800 dark:text-zinc-100'
+                                            : 'text-stone-700 dark:text-zinc-300'
+                                        }`}
+                                      >
                                         {activeFormat}
                                       </span>
                                       <span aria-hidden="true">·</span>
                                       <span>{item.supermarket}</span>
-                                      {isPurchased && (
-                                        <>
-                                          <span aria-hidden="true">·</span>
-                                          <span className="font-semibold text-[#1B6B4A] dark:text-[#4CD49A]">
-                                            Comprado
-                                          </span>
-                                        </>
-                                      )}
-                                      {isReplaced && (
-                                        <>
-                                          <span aria-hidden="true">·</span>
-                                          <span className="font-semibold text-amber-800 dark:text-amber-400">
-                                            Reemplazado
-                                          </span>
-                                        </>
-                                      )}
                                     </div>
 
                                     {/* Visual evidence of price / item adjustments */}
@@ -998,9 +1007,11 @@ export function ShoppingListView({
                                     <div className="flex items-center justify-end gap-1">
                                       <span
                                         className={`font-mono text-[15px] font-bold tabular-nums ${
-                                          isDone
-                                            ? 'text-stone-700 dark:text-zinc-300'
-                                            : 'text-stone-900 dark:text-zinc-100'
+                                          isPurchased
+                                            ? 'text-[#145338] dark:text-[#6EE7B7]'
+                                            : isReplaced
+                                              ? 'text-amber-800 dark:text-amber-300'
+                                              : 'text-stone-900 dark:text-zinc-100'
                                         }`}
                                       >
                                         {formatCurrency(lineTotal, currency)}
