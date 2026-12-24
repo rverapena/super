@@ -13,6 +13,7 @@ import {
 import { PRODUCT_CATEGORIES } from '../types';
 import type { MasterProduct, ProductCategory, ShoppingListItem } from '../types';
 import { formatCurrency, formatSaleUnit } from '../utils/formatters';
+import { normalizeSearchText, resolveProductCategory } from '../utils/categories';
 import { NutritionPanel } from './NutritionPanel';
 
 interface MasterListViewProps {
@@ -53,7 +54,8 @@ export function MasterListView({
   const categoryCounts = useMemo(() => {
     const counts = new Map<ProductCategory, number>();
     for (const p of masterProducts) {
-      counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+      const family = resolveProductCategory(p.category, p.name);
+      counts.set(family, (counts.get(family) ?? 0) + 1);
     }
     return counts;
   }, [masterProducts]);
@@ -63,15 +65,14 @@ export function MasterListView({
   }, [categoryCounts]);
 
   const filteredProducts = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = normalizeSearchText(search);
     return masterProducts
       .filter((p) => {
-        const matchesCat = selectedCategory === 'Todas' || p.category === selectedCategory;
+        const family = resolveProductCategory(p.category, p.name);
+        const matchesCat = selectedCategory === 'Todas' || family === selectedCategory;
         const matchesQuery =
           !q ||
-          p.name.toLowerCase().includes(q) ||
-          p.supermarket.toLowerCase().includes(q) ||
-          p.category.toLowerCase().includes(q);
+          normalizeSearchText(`${p.name} ${p.supermarket} ${family} ${p.category}`).includes(q);
         return matchesCat && matchesQuery;
       })
       .sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
@@ -110,8 +111,8 @@ export function MasterListView({
           >
             <Store className="w-5 h-5 text-[#1B6B4A] dark:text-[#4CD49A] shrink-0" />
             <div className="min-w-0">
-              <div className="text-sm font-semibold text-stone-900 dark:text-zinc-100">Buscar en supermercados</div>
-              <div className="text-xs text-stone-500 dark:text-zinc-400 truncate">Precios y formatos de tiendas locales</div>
+              <div className="text-sm font-semibold text-stone-900 dark:text-zinc-100">Buscar nuevos productos</div>
+              <div className="text-xs text-stone-500 dark:text-zinc-400 truncate">Precios, fotos y formatos en línea</div>
             </div>
           </button>
 

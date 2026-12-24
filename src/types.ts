@@ -1,12 +1,11 @@
 export type ProductCategory =
+  | 'Carnes'
   | 'Lácteos'
-  | 'Despensa'
-  | 'Frutas y Verduras'
-  | 'Carnes y Proteínas'
-  | 'Panadería'
+  | 'Aseo del hogar'
   | 'Bebidas'
-  | 'Congelados'
-  | 'Limpieza y Hogar'
+  | 'Panadería'
+  | 'Fiambrería'
+  | 'Abarrotes'
   | 'Otros';
 
 export type UnitOfMeasure = 'un' | 'g' | 'kg' | 'ml' | 'L' | 'pack' | 'doc';
@@ -73,6 +72,25 @@ export interface ShoppingTrip {
   items: ShoppingListItem[];
   createdAt: string;
   completedAt?: string;
+  receiptImage?: string;
+}
+
+export interface ScannedReceiptItem {
+  receiptName: string;
+  matchedItemId: string;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+  discount?: number;
+  category: ProductCategory;
+  formatQuantity: number;
+  unit: UnitOfMeasure;
+}
+
+export interface ScannedReceiptResult {
+  supermarket: string;
+  receiptTotal: number;
+  items: ScannedReceiptItem[];
 }
 
 export interface StorePreferences {
@@ -97,17 +115,17 @@ export interface ScannedProductDraft {
   priceDetectedInImage?: boolean;
   nutritionDetectedInImage?: boolean;
   imagePreview?: string;
+  productUrl?: string;
 }
 
 export const PRODUCT_CATEGORIES: ProductCategory[] = [
+  'Carnes',
   'Lácteos',
-  'Despensa',
-  'Frutas y Verduras',
-  'Carnes y Proteínas',
-  'Panadería',
+  'Aseo del hogar',
   'Bebidas',
-  'Congelados',
-  'Limpieza y Hogar',
+  'Panadería',
+  'Fiambrería',
+  'Abarrotes',
   'Otros',
 ];
 

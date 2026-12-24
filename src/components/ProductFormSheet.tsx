@@ -14,6 +14,7 @@ import type {
 } from '../types';
 import { lookupProductNutrition, scanProductImage } from '../services/api';
 import { compressImageFile } from '../utils/formatters';
+import { resolveProductCategory } from '../utils/categories';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 
 interface ProductFormSheetProps {
@@ -74,7 +75,11 @@ export function ProductFormSheet({
 }: ProductFormSheetProps) {
   useDialogA11y(onClose);
   const [name, setName] = useState(initialData?.name ?? '');
-  const [category, setCategory] = useState<ProductCategory>(initialData?.category ?? 'Despensa');
+  const [category, setCategory] = useState<ProductCategory>(
+    initialData?.category
+      ? resolveProductCategory(initialData.category, initialData.name)
+      : 'Abarrotes'
+  );
   const [formatQuantity, setFormatQuantity] = useState(String(initialData?.formatQuantity ?? 1));
   const [unit, setUnit] = useState<UnitOfMeasure>(initialData?.unit ?? 'un');
   const [estimatedPrice, setEstimatedPrice] = useState(

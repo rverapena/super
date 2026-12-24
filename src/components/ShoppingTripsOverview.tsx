@@ -7,12 +7,16 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Eye,
   Pencil,
+  Receipt,
   ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react';
-import type { ShoppingTrip, ShoppingTripStatus, StorePreferences } from '../types';
+import type { ShoppingListItem, ShoppingTrip, ShoppingTripStatus, StorePreferences } from '../types';
+import { SUPERMARKET_CATALOG, SUPERMARKET_GROUPS, findSupermarketInfo } from '../data/supermarkets';
+import { ReceiptSheet } from './ReceiptSheet';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import {
   computeTripTotals,
@@ -48,18 +52,31 @@ export function TripFormSheet({
     initialTrip?.plannedDate ?? getTodayIsoDate()
   );
   const [title, setTitle] = useState(initialTrip?.title ?? '');
-  const [supermarket, setSupermarket] = useState(
-    initialTrip?.supermarket ?? preferences.supermarket.split(',')[0]?.trim() ?? ''
+  const initialStore =
+    initialTrip?.supermarket ?? preferences.supermarket.split(',')[0]?.trim() ?? 'Lider';
+  const matchedInitial = findSupermarketInfo(initialStore);
+  const [selectedStoreOption, setSelectedStoreOption] = useState<string>(
+    matchedInitial ? matchedInitial.name : initialStore ? '__other__' : 'Lider'
+  );
+  const [customSupermarket, setCustomSupermarket] = useState(
+    matchedInitial ? '' : initialStore
   );
   const [preloadMaster, setPreloadMaster] = useState(false);
+
+  const selectedCatalogInfo =
+    selectedStoreOption !== '__other__' ? findSupermarketInfo(selectedStoreOption) : undefined;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!plannedDate) return;
+    const resolvedSupermarket =
+      selectedStoreOption === '__other__'
+        ? customSupermarket.trim() || 'Supermercado local'
+        : selectedStoreOption;
     onSave({
       title: title.trim() || `Compra ${formatPlannedDate(plannedDate)}`,
       plannedDate,
-      supermarket: supermarket.trim() || 'Supermercado local',
+      supermarket: resolvedSupermarket,
       preloadMaster: !isEditing && preloadMaster,
     });
   };
@@ -124,16 +141,42 @@ export function TripFormSheet({
 
           <div>
             <label htmlFor="trip-store" className="block text-xs font-medium text-stone-700 dark:text-zinc-300 mb-1">
-              Supermercado planificado
+              Supermercado
             </label>
-            <input
+            <select
               id="trip-store"
-              type="text"
-              value={supermarket}
-              onChange={(e) => setSupermarket(e.target.value)}
-              placeholder="Ej: Lider, Jumbo, Mercadona"
-              className="w-full h-11 px-3.5 rounded-xl border border-stone-300 dark:border-[#3A3F49] bg-white dark:bg-[#272A30] text-sm text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#1B6B4A] dark:focus:border-[#4CD49A] focus:ring-2 focus:ring-[#1B6B4A]/20 dark:focus:ring-[#4CD49A]/20"
-            />
+              value={selectedStoreOption}
+              onChange={(e) => setSelectedStoreOption(e.target.value)}
+              className="w-full h-11 px-3 rounded-xl border border-stone-300 dark:border-[#3A3F49] bg-white dark:bg-[#272A30] text-sm text-stone-900 dark:text-zinc-100 focus:outline-none focus:border-[#1B6B4A] dark:focus:border-[#4CD49A] focus:ring-2 focus:ring-[#1B6B4A]/20 dark:focus:ring-[#4CD49A]/20"
+            >
+              {SUPERMARKET_GROUPS.map((group) => (
+                <optgroup key={group} label={group}>
+                  {SUPERMARKET_CATALOG.filter((s) => s.group === group).map((s) => (
+                    <option key={s.name} value={s.name}>
+                      {s.name} ({s.format})
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+              <option value="__other__">Otro (escribir manualmente)</option>
+            </select>
+
+            {selectedCatalogInfo ? (
+              <p className="mt-1.5 text-[11px] text-stone-500 dark:text-zinc-400">
+                <span className="font-semibold text-stone-700 dark:text-zinc-300">
+                  {selectedCatalogInfo.group}
+                </span>{' '}
+                · {selectedCatalogInfo.format}
+              </p>
+            ) : (
+              <input
+                type="text"
+                value={customSupermarket}
+                onChange={(e) => setCustomSupermarket(e.target.value)}
+                placeholder="Nombre del supermercado o tienda"
+                className="mt-2 w-full h-11 px-3.5 rounded-xl border border-stone-300 dark:border-[#3A3F49] bg-white dark:bg-[#272A30] text-sm text-stone-900 dark:text-zinc-100 placeholder:text-stone-400 dark:placeholder:text-zinc-500 focus:outline-none focus:border-[#1B6B4A] dark:focus:border-[#4CD49A] focus:ring-2 focus:ring-[#1B6B4A]/20 dark:focus:ring-[#4CD49A]/20"
+              />
+            )}
           </div>
 
           {!isEditing && masterCount > 0 && (
@@ -189,6 +232,12 @@ interface ShoppingTripsOverviewProps {
   onDuplicateTrip: (tripId: string) => void;
   onDeleteTrip: (tripId: string) => void;
   onOpenReports: () => void;
+  onSaveReceiptImage: (tripId: string, receiptImage: string | null) => Promise<boolean>;
+  onApplyReceiptCorrections: (
+    tripId: string,
+    updatedItems: ShoppingListItem[],
+    newReceiptImage?: string | null
+  ) => Promise<boolean>;
 }
 
 type OverviewFilter = 'all' | 'upcoming' | 'completed';
@@ -203,10 +252,18 @@ export function ShoppingTripsOverview({
   onDuplicateTrip,
   onDeleteTrip,
   onOpenReports,
+  onSaveReceiptImage,
+  onApplyReceiptCorrections,
 }: ShoppingTripsOverviewProps) {
   const [filter, setFilter] = useState<OverviewFilter>('all');
   const [creatingTrip, setCreatingTrip] = useState(false);
   const [editingTrip, setEditingTrip] = useState<ShoppingTrip | null>(null);
+  const [receiptTripId, setReceiptTripId] = useState<string | null>(null);
+
+  const receiptTrip = useMemo(
+    () => (receiptTripId ? trips.find((t) => t.id === receiptTripId) ?? null : null),
+    [trips, receiptTripId]
+  );
 
   const enrichedTrips = useMemo(() => {
     return trips.map((trip) => ({
@@ -494,6 +551,26 @@ export function ShoppingTripsOverview({
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
+                      onClick={() => setReceiptTripId(trip.id)}
+                      aria-label={trip.receiptImage ? `Ver boleta de ${trip.title}` : `Guardar boleta de ${trip.title}`}
+                      title={trip.receiptImage ? 'Ver imagen de la boleta y ajustes' : 'Guardar y leer boleta'}
+                      className={`min-h-[40px] flex items-center justify-center rounded-xl transition-colors ${
+                        trip.receiptImage
+                          ? 'px-2.5 gap-1.5 text-xs font-semibold text-[#1B6B4A] dark:text-[#6EE7B7] bg-[#EBF5F0] dark:bg-[#1B6B4A]/25 border border-[#1B6B4A]/25 dark:border-[#4CD49A]/35 hover:bg-[#d8ede2] dark:hover:bg-[#1B6B4A]/40'
+                          : 'min-w-[40px] text-stone-500 dark:text-zinc-400 hover:text-[#1B6B4A] dark:hover:text-[#4CD49A] hover:bg-[#EBF5F0] dark:hover:bg-[#1B6B4A]/25'
+                      }`}
+                    >
+                      {trip.receiptImage ? (
+                        <>
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Ver boleta</span>
+                        </>
+                      ) : (
+                        <Receipt className="w-4 h-4" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setEditingTrip(trip)}
                       aria-label={`Editar fecha de ${trip.title}`}
                       className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-stone-500 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-100 hover:bg-stone-100 dark:hover:bg-[#272A30] transition-colors"
@@ -553,6 +630,16 @@ export function ShoppingTripsOverview({
             setEditingTrip(null);
           }}
           onClose={() => setEditingTrip(null)}
+        />
+      )}
+
+      {receiptTrip && (
+        <ReceiptSheet
+          trip={receiptTrip}
+          preferences={preferences}
+          onSaveReceiptImage={onSaveReceiptImage}
+          onApplyReceiptCorrections={onApplyReceiptCorrections}
+          onClose={() => setReceiptTripId(null)}
         />
       )}
     </div>

@@ -5,12 +5,9 @@ import type {
   UnitOfMeasure,
 } from '../../src/types.ts';
 
-export type SupermarketSite = 'all' | 'lider' | 'jumbo' | 'santaisabel';
-
-interface SiteSearchResult {
+export interface CatalogSearchResult {
   products: ScannedProductDraft[];
   sources: SearchSource[];
-  warning?: string;
 }
 
 const BROWSER_HEADERS = {
@@ -20,176 +17,148 @@ const BROWSER_HEADERS = {
   'Accept-Language': 'es-CL,es;q=0.9',
 };
 
+interface JsonLdItemList {
+  '@type'?: string;
+  itemListElement?: Array<{
+    name?: string;
+    url?: string;
+    item?: {
+      name?: string;
+      url?: string;
+      image?: string;
+      brand?: { name?: string } | string;
+      offers?: { price?: number | string };
+    };
+  }>;
+}
+
 export class SupermarketSearchService {
-  async search(query: string, site: SupermarketSite = 'all'): Promise<SiteSearchResult> {
-    try {
-      const cleanQuery = query.trim();
-      if (!cleanQuery) {
-        return { products: [], sources: [] };
-      }
-
-      if (site === 'lider') {
-        return await this.searchLider(cleanQuery, 8);
-      }
-      if (site === 'jumbo') {
-        return await this.searchCencosud('jumbo', cleanQuery, 8);
-      }
-      if (site === 'santaisabel') {
-        return await this.searchCencosud('santaisabel', cleanQuery, 8);
-      }
-
-      const settled = await Promise.allSettled([
-        this.searchLider(cleanQuery, 3),
-        this.searchCencosud('jumbo', cleanQuery, 3),
-        this.searchCencosud('santaisabel', cleanQuery, 3),
-      ]);
-
-      const products: ScannedProductDraft[] = [];
-      const sources: SearchSource[] = [];
-      const warnings: string[] = [];
-
-      for (const res of settled) {
-        if (res.status === 'fulfilled') {
-          products.push(...res.value.products);
-          sources.push(...res.value.sources);
-          if (res.value.warning) warnings.push(res.value.warning);
-        }
-      }
-
-      return {
-        products,
-        sources,
-        ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
-      };
-    } catch (err) {
-      console.error('[SupermarketSearchService Error]', err);
-      throw new Error('No se pudo consultar los sitios de supermercados.');
-    }
-  }
-
-  private async searchLider(query: string, limit: number): Promise<SiteSearchResult> {
-    const searchUrl = `https://www.lider.cl/search?q=${encodeURIComponent(query)}`;
-    try {
-      const resp = await fetch(searchUrl, {
-        headers: BROWSER_HEADERS,
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!resp.ok) {
-        if (resp.status === 412 || resp.status === 403 || resp.status === 429) {
-          return {
-            products: [],
-            sources: [{ title: 'Abrir búsqueda en Lider (lider.cl)', uri: searchUrl }],
-            warning: `Lider (lider.cl) bloquea consultas automáticas desde servidor (HTTP ${resp.status}). Abre el enlace directo o selecciona Jumbo / Santa Isabel.`,
-          };
-        }
-        throw new Error(`Lider respondió con estado ${resp.status}`);
-      }
-      const html = await resp.text();
-      const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
-      if (!match) {
-        return { products: [], sources: [{ title: 'Lider — Búsqueda', uri: searchUrl }] };
-      }
-
-      const data = JSON.parse(match[1]) as {
-        props?: {
-          pageProps?: {
-            initialData?: {
-              searchResult?: {
-                itemStacks?: Array<{ items?: Array<Record<string, unknown>> }>;
-              };
-            };
-          };
-        };
-      };
-
-      const rawItems = data?.props?.pageProps?.initialData?.searchResult?.itemStacks?.[0]?.items ?? [];
-      const products: ScannedProductDraft[] = [];
-
-      for (const item of rawItems) {
-        if (products.length >= limit) break;
-        const name = typeof item.name === 'string' ? item.name.trim() : '';
-        if (!name) continue;
-
-        const brand = typeof item.brand === 'string' ? item.brand.trim() : '';
-        const fullName =
-          brand && !name.toLowerCase().includes(brand.toLowerCase()) ? `${name} ${brand}` : name;
-
-        const rawPrice =
-          typeof item.price === 'number'
-            ? item.price
-            : typeof (item.priceInfo as Record<string, unknown> | undefined)?.linePrice === 'string'
-              ? Number(
-                  String((item.priceInfo as Record<string, unknown>).linePrice).replace(/[^\d]/g, '')
-                )
-              : 0;
-
-        const { formatQuantity, unit } = this.inferFormatFromName(fullName);
-        const imagePreview = typeof item.image === 'string' ? item.image : undefined;
-
-        products.push({
-          name: fullName,
-          category: this.inferCategoryFromName(fullName),
-          formatQuantity,
-          unit,
-          estimatedPrice: Math.max(0, Math.round(Number(rawPrice) || 0)),
-          supermarket: 'Lider',
-          nutrition: null,
-          imagePreview,
-        });
-      }
-
-      return {
-        products,
-        sources: [{ title: 'Lider (lider.cl)', uri: searchUrl }],
-      };
-    } catch (err) {
-      console.error('[Lider Search Error]', err);
+  async searchFastCatalog(query: string, maxResults = 8): Promise<CatalogSearchResult> {
+    const cleanQuery = query.trim();
+    if (!cleanQuery) {
       return { products: [], sources: [] };
     }
+
+    const [jumboRes, santaRes] = await Promise.allSettled([
+      this.searchCencosudStreaming('jumbo', cleanQuery, 6),
+      this.searchCencosudStreaming('santaisabel', cleanQuery, 4),
+    ]);
+
+    const jumboProducts = jumboRes.status === 'fulfilled' ? jumboRes.value.products : [];
+    const santaProducts = santaRes.status === 'fulfilled' ? santaRes.value.products : [];
+    const sources: SearchSource[] = [];
+    if (jumboRes.status === 'fulfilled' && jumboProducts.length > 0) {
+      sources.push(...jumboRes.value.sources);
+    }
+    if (santaRes.status === 'fulfilled' && santaProducts.length > 0) {
+      sources.push(...santaRes.value.sources);
+    }
+
+    // Interleave results from both catalogs for variety while avoiding exact duplicates
+    const combined: ScannedProductDraft[] = [];
+    const seenKeys = new Set<string>();
+    const maxLen = Math.max(jumboProducts.length, santaProducts.length);
+
+    for (let i = 0; i < maxLen && combined.length < maxResults; i++) {
+      for (const list of [jumboProducts, santaProducts]) {
+        if (i >= list.length || combined.length >= maxResults) continue;
+        const item = list[i];
+        const dedupeKey = `${item.supermarket.toLowerCase()}|${item.name.toLowerCase()}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          combined.push(item);
+        }
+      }
+    }
+
+    return { products: combined, sources };
   }
 
-  private async searchCencosud(
+  private async searchCencosudStreaming(
     site: 'jumbo' | 'santaisabel',
     query: string,
     limit: number
-  ): Promise<SiteSearchResult> {
+  ): Promise<CatalogSearchResult> {
     const domain = site === 'jumbo' ? 'www.jumbo.cl' : 'www.santaisabel.cl';
     const label = site === 'jumbo' ? 'Jumbo' : 'Santa Isabel';
     const searchUrl = `https://${domain}/busqueda?ft=${encodeURIComponent(query)}`;
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+
     try {
       const resp = await fetch(searchUrl, {
         headers: BROWSER_HEADERS,
-        signal: AbortSignal.timeout(10000),
+        signal: controller.signal,
       });
-      if (!resp.ok) {
-        throw new Error(`${label} respondió con estado ${resp.status}`);
+      if (!resp.ok || !resp.body) {
+        return { products: [], sources: [] };
       }
-      const html = await resp.text();
-      const ldMatches = html.matchAll(/<script type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi);
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let html = '';
+      let extractedJson: string | null = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        html += decoder.decode(value, { stream: true });
+
+        // Stop downloading immediately once the JSON-LD ItemList script tag closes (~40 KB instead of ~650 KB)
+        const itemListIdx = html.indexOf('"@type":"ItemList"');
+        const altIdx = itemListIdx === -1 ? html.indexOf('"@type": "ItemList"') : itemListIdx;
+        if (altIdx !== -1) {
+          const scriptStart = html.lastIndexOf('<script', altIdx);
+          const scriptClose = html.indexOf('</script>', altIdx);
+          if (scriptStart !== -1 && scriptClose !== -1) {
+            const tagEnd = html.indexOf('>', scriptStart);
+            if (tagEnd !== -1 && tagEnd < scriptClose) {
+              extractedJson = html.slice(tagEnd + 1, scriptClose);
+              controller.abort();
+              break;
+            }
+          }
+        }
+
+        // Safety cap at 220 KB if no ItemList appeared
+        if (html.length > 220000) {
+          controller.abort();
+          break;
+        }
+      }
+
+      const jsonBlocks: string[] = [];
+      if (extractedJson) {
+        jsonBlocks.push(extractedJson);
+      } else {
+        for (const m of html.matchAll(/<script type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi)) {
+          jsonBlocks.push(m[1]);
+        }
+      }
 
       const products: ScannedProductDraft[] = [];
-      for (const m of ldMatches) {
+      for (const rawBlock of jsonBlocks) {
         try {
-          const parsed = JSON.parse(m[1]) as {
-            '@type'?: string;
-            itemListElement?: Array<{
-              name?: string;
-              item?: {
-                name?: string;
-                image?: string;
-                brand?: { name?: string };
-                offers?: { price?: number | string };
-              };
-            }>;
-          };
+          const parsed = JSON.parse(rawBlock) as JsonLdItemList;
           if (parsed['@type'] !== 'ItemList' || !Array.isArray(parsed.itemListElement)) continue;
 
           for (const entry of parsed.itemListElement) {
             if (products.length >= limit) break;
             const prod = entry.item;
-            const name = (prod?.name || entry.name || '').trim();
-            if (!name) continue;
+            const baseName = (prod?.name || entry.name || '').trim();
+            if (!baseName) continue;
+
+            const brandName =
+              typeof prod?.brand === 'string'
+                ? prod.brand.trim()
+                : typeof prod?.brand?.name === 'string'
+                  ? prod.brand.name.trim()
+                  : '';
+            const fullName =
+              brandName && !baseName.toLowerCase().includes(brandName.toLowerCase())
+                ? `${brandName} ${baseName}`
+                : baseName;
 
             const priceRaw = prod?.offers?.price;
             const price =
@@ -198,17 +167,30 @@ export class SupermarketSearchService {
                 : typeof priceRaw === 'string'
                   ? Number(priceRaw.replace(/[^\d.]/g, ''))
                   : 0;
+            if (!price || price <= 0) continue;
 
-            const { formatQuantity, unit } = this.inferFormatFromName(name);
+            const { formatQuantity, unit } = this.inferFormatFromName(fullName);
+            const productUrl =
+              typeof prod?.url === 'string' && /^https?:\/\//i.test(prod.url)
+                ? prod.url
+                : typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url)
+                  ? entry.url
+                  : undefined;
+            const imagePreview =
+              typeof prod?.image === 'string' && /^https?:\/\//i.test(prod.image)
+                ? prod.image
+                : undefined;
+
             products.push({
-              name,
-              category: this.inferCategoryFromName(name),
+              name: fullName,
+              category: this.inferCategoryFromName(fullName),
               formatQuantity,
               unit,
               estimatedPrice: Math.max(0, Math.round(Number(price) || 0)),
               supermarket: label,
               nutrition: null,
-              imagePreview: typeof prod?.image === 'string' ? prod.image : undefined,
+              imagePreview,
+              productUrl,
             });
           }
         } catch {
@@ -218,11 +200,12 @@ export class SupermarketSearchService {
 
       return {
         products,
-        sources: [{ title: `${label} (${domain})`, uri: searchUrl }],
+        sources: products.length > 0 ? [{ title: `${label} (${domain})`, uri: searchUrl }] : [],
       };
-    } catch (err) {
-      console.error(`[${label} Search Error]`, err);
+    } catch {
       return { products: [], sources: [] };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -251,16 +234,28 @@ export class SupermarketSearchService {
 
   private inferCategoryFromName(name: string): ProductCategory {
     const lower = name.toLowerCase();
+    if (/jam[oó]n|salame|salami|mortadela|cecina|vienesa|salchicha|chorizo|longaniza|pat[eé]|fiambre|tocino|pastrami|peperoni|pepperoni|arrollado/.test(lower)) {
+      return 'Fiambrería';
+    }
     if (/leche|yogur|queso|mantequilla|crema|kefir|postre/.test(lower)) return 'Lácteos';
-    if (/manzana|plátano|platano|palta|tomate|cebolla|lechuga|papa|limón|limon|fruta|verdura/.test(lower))
-      return 'Frutas y Verduras';
-    if (/pollo|vacuno|cerdo|carne|salmón|salmon|atún|atun|huevo|jamón|jamon|pavo/.test(lower))
-      return 'Carnes y Proteínas';
-    if (/pan |marraqueta|hallulla|molde|tortilla|croissant|queque/.test(lower)) return 'Panadería';
-    if (/agua|jugo|bebida|néctar|nectar|té |te |café|cafe|cerveza|vino/.test(lower)) return 'Bebidas';
-    if (/congelad|helado|nugget|pizza|papas fritas/.test(lower)) return 'Congelados';
-    if (/detergente|cloro|lavaloza|confort|papel higiénico|toalla|limpia|shampoo|jabón|jabon/.test(lower))
-      return 'Limpieza y Hogar';
-    return 'Despensa';
+    if (/pollo|vacuno|cerdo|carne|salm[oó]n|pavo|lomito|posta|pulpa|chuleta|costillar|molida|pechuga/.test(lower)) {
+      return 'Carnes';
+    }
+    if (/pan |marraqueta|hallulla|molde|tortilla|croissant|queque|brioche|panader/.test(lower)) {
+      return 'Panadería';
+    }
+    if (/agua|jugo|bebida|n[eé]ctar|t[eé] |caf[eé]|cerveza|vino|coca|soda|gaseosa/.test(lower)) {
+      return 'Bebidas';
+    }
+    if (/detergente|cloro|lavaloza|confort|papel higi[eé]nico|toalla|limpia|shampoo|jab[oó]n|esponja|bolsa|suavizante|desinfectante/.test(lower)) {
+      return 'Aseo del hogar';
+    }
+    if (/arroz|fideo|pasta|aceite|az[uú]car|sal |harina|at[uú]n|conserva|salsa|galleta|cereal|legumbre|lenteja|poroto|garbanzo|mermelada|aceituna|mayonesa|ketchup|mostaza/.test(lower)) {
+      return 'Abarrotes';
+    }
+    if (/manzana|pl[aá]tano|palta|tomate|cebolla|lechuga|papa|lim[oó]n|fruta|verdura|acelga|durazno|apio|congelad|helado|nugget|pizza/.test(lower)) {
+      return 'Otros';
+    }
+    return 'Abarrotes';
   }
 }

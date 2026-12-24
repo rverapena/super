@@ -10,6 +10,8 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { ProductCategory, ShoppingTrip } from '../types';
+import { findSupermarketInfo } from '../data/supermarkets';
+import { resolveProductCategory } from '../utils/categories';
 import {
   computeTripTotals,
   formatCurrency,
@@ -110,14 +112,17 @@ export function ReportsView({ trips, currency, onOpenTrip }: ReportsViewProps) {
           tripReplaced += 1;
         }
 
-        const catEntry = byCategory.get(item.category) ?? { spent: 0, units: 0, lines: 0 };
+        const resolvedFamily = resolveProductCategory(item.category, item.name);
+        const catEntry = byCategory.get(resolvedFamily) ?? { spent: 0, units: 0, lines: 0 };
         catEntry.spent += lineSpent;
         catEntry.units += item.quantityToBuy;
         catEntry.lines += 1;
-        byCategory.set(item.category, catEntry);
+        byCategory.set(resolvedFamily, catEntry);
 
-        const storeName = item.supermarket?.trim() || trip.supermarket?.trim() || 'Supermercado local';
-        const storeEntry = bySupermarket.get(storeName) ?? {
+        const storeName = trip.supermarket?.trim() || item.supermarket?.trim() || 'Supermercado local';
+        const matchedStore = findSupermarketInfo(storeName);
+        const displayStoreName = matchedStore ? matchedStore.name : storeName;
+        const storeEntry = bySupermarket.get(displayStoreName) ?? {
           spent: 0,
           trips: new Set<string>(),
           lines: 0,
@@ -125,7 +130,7 @@ export function ReportsView({ trips, currency, onOpenTrip }: ReportsViewProps) {
         storeEntry.spent += lineSpent;
         storeEntry.trips.add(trip.id);
         storeEntry.lines += 1;
-        bySupermarket.set(storeName, storeEntry);
+        bySupermarket.set(displayStoreName, storeEntry);
 
         if (item.nutrition) {
           foodItemsWithNut += 1;
@@ -161,13 +166,18 @@ export function ReportsView({ trips, currency, onOpenTrip }: ReportsViewProps) {
       .sort((a, b) => b.spent - a.spent);
 
     const supermarkets = Array.from(bySupermarket.entries())
-      .map(([name, data]) => ({
-        name,
-        spent: data.spent,
-        tripCount: data.trips.size,
-        lines: data.lines,
-        sharePct: totalSpent > 0 ? Math.round((data.spent / totalSpent) * 100) : 0,
-      }))
+      .map(([name, data]) => {
+        const info = findSupermarketInfo(name);
+        return {
+          name,
+          group: info?.group,
+          format: info?.format,
+          spent: data.spent,
+          tripCount: data.trips.size,
+          lines: data.lines,
+          sharePct: totalSpent > 0 ? Math.round((data.spent / totalSpent) * 100) : 0,
+        };
+      })
       .sort((a, b) => b.spent - a.spent);
 
     const tripCount = tripRows.length;
@@ -470,6 +480,11 @@ export function ReportsView({ trips, currency, onOpenTrip }: ReportsViewProps) {
                         <div className="text-sm font-semibold text-stone-900 dark:text-zinc-100 truncate">
                           {store.name}
                         </div>
+                        {(store.group || store.format) && (
+                          <div className="text-[11px] text-[#1B6B4A] dark:text-[#4CD49A] font-medium truncate">
+                            {[store.group, store.format].filter(Boolean).join(' · ')}
+                          </div>
+                        )}
                         <div className="text-xs text-stone-500 dark:text-zinc-400 tabular-nums">
                           {store.tripCount} compra{store.tripCount > 1 ? 's' : ''} · {store.lines}{' '}
                           artículos · {store.sharePct}%

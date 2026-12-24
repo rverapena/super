@@ -11,10 +11,7 @@ import { BigQueryRepositoryError } from './server/db/BaseBigQueryRepository.ts';
 import { MasterProductRepository } from './server/db/MasterProductRepository.ts';
 import { ShoppingTripRepository } from './server/db/ShoppingTripRepository.ts';
 import { UserRepository } from './server/db/UserRepository.ts';
-import {
-  SupermarketSearchService,
-  type SupermarketSite,
-} from './server/services/SupermarketScraper.ts';
+import { SupermarketSearchService } from './server/services/SupermarketScraper.ts';
 import type {
   MasterProduct,
   ProductCategory,
@@ -223,7 +220,7 @@ function extractSessionToken(req: Request): string | null {
 const userRepo = new UserRepository();
 const masterRepo = new MasterProductRepository();
 const tripRepo = new ShoppingTripRepository();
-const supermarketService = new SupermarketSearchService();
+const catalogSearchService = new SupermarketSearchService();
 
 function handleRepositoryError(err: unknown, res: Response, fallbackMessage: string) {
   console.error('[BigQuery Repository Error]', err);
@@ -469,14 +466,13 @@ function extractJsonBlock(rawText: string): unknown {
 }
 
 const VALID_CATEGORIES = [
+  'Carnes',
   'Lácteos',
-  'Despensa',
-  'Frutas y Verduras',
-  'Carnes y Proteínas',
-  'Panadería',
+  'Aseo del hogar',
   'Bebidas',
-  'Congelados',
-  'Limpieza y Hogar',
+  'Panadería',
+  'Fiambrería',
+  'Abarrotes',
   'Otros',
 ];
 
@@ -497,10 +493,30 @@ function normalizeUnit(unit: unknown): string {
 }
 
 function normalizeCategory(category: unknown): string {
-  if (typeof category === 'string' && VALID_CATEGORIES.includes(category.trim())) {
-    return category.trim();
+  if (typeof category !== 'string') return 'Abarrotes';
+  const cleaned = category.trim();
+  if (VALID_CATEGORIES.includes(cleaned)) {
+    return cleaned;
   }
-  return 'Despensa';
+  const normalized = cleaned
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  if (normalized === 'despensa' || normalized.includes('abarrote')) return 'Abarrotes';
+  if (normalized === 'limpieza y hogar' || normalized.includes('aseo') || normalized.includes('limpieza')) {
+    return 'Aseo del hogar';
+  }
+  if (normalized === 'carnes y proteinas' || normalized.includes('carne')) return 'Carnes';
+  if (normalized.includes('fiambre') || normalized.includes('cecina') || normalized.includes('embutido')) {
+    return 'Fiambrería';
+  }
+  if (normalized.includes('lacteo')) return 'Lácteos';
+  if (normalized.includes('bebida')) return 'Bebidas';
+  if (normalized.includes('panaderia') || normalized === 'pan') return 'Panadería';
+  if (normalized === 'frutas y verduras' || normalized === 'congelados' || normalized === 'otros') {
+    return 'Otros';
+  }
+  return 'Abarrotes';
 }
 
 function sanitizePromptText(val: unknown, fallback: string, maxLen: number): string {
@@ -511,6 +527,49 @@ function sanitizePromptText(val: unknown, fallback: string, maxLen: number): str
     .trim()
     .slice(0, maxLen);
   return cleaned || fallback;
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['CLP', 'ARS', 'COP']);
+
+function isZeroDecimalCurrency(currency: string): boolean {
+  return ZERO_DECIMAL_CURRENCIES.has(currency.trim().toUpperCase());
+}
+
+function parseMoneyAmount(val: unknown, zeroDecimal: boolean): number | null {
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val < 0) return null;
+    return val;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed || /^-\s*\d/.test(trimmed)) return null;
+    const stripped = trimmed.replace(/[^\d.,]/g, '');
+    if (!stripped) return null;
+
+    let normalized = stripped;
+    const lastComma = stripped.lastIndexOf(',');
+    const lastDot = stripped.lastIndexOf('.');
+    if (lastComma !== -1 && lastDot !== -1) {
+      if (lastComma > lastDot) {
+        normalized = stripped.replace(/\./g, '').replace(',', '.');
+      } else {
+        normalized = stripped.replace(/,/g, '');
+      }
+    } else if (lastComma !== -1) {
+      const decimals = stripped.length - lastComma - 1;
+      normalized = decimals === 3 || zeroDecimal ? stripped.replace(/,/g, '') : stripped.replace(',', '.');
+    } else if (lastDot !== -1) {
+      const dots = (stripped.match(/\./g) || []).length;
+      const decimals = stripped.length - lastDot - 1;
+      if (dots > 1 || decimals === 3) {
+        normalized = stripped.replace(/\./g, '');
+      }
+    }
+
+    const parsed = parseFloat(normalized);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
 }
 
 function toOptionalNumber(val: unknown): number | null {
@@ -583,7 +642,11 @@ async function startServer() {
   const defaultJson = express.json({ limit: '100kb' });
   const scanJson = express.json({ limit: '15mb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (req.path === '/api/scan-product') {
+    if (
+      req.path === '/api/scan-product' ||
+      req.path === '/api/scan-receipt' ||
+      /^\/api\/trips\/[^/]+\/receipt$/.test(req.path)
+    ) {
       return scanJson(req, res, next);
     }
     return defaultJson(req, res, next);
@@ -907,6 +970,30 @@ async function startServer() {
     }
   });
 
+  app.put('/api/trips/:id/receipt', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const userEmail = String(res.locals.userEmail);
+      const { id } = req.params;
+      const body = (req.body ?? {}) as { receiptImage?: string | null };
+      const receiptImage =
+        typeof body.receiptImage === 'string' && body.receiptImage.trim()
+          ? body.receiptImage.trim()
+          : null;
+      const updated = await tripRepo.updateTripReceipt(userEmail, id, receiptImage);
+      if (!updated) {
+        return res.status(404).json({ error: 'Compra no encontrada.' });
+      }
+      return res.json({
+        ok: true,
+        message: receiptImage
+          ? 'Boleta guardada en BigQuery.'
+          : 'Boleta eliminada de BigQuery.',
+      });
+    } catch (err) {
+      return handleRepositoryError(err, res, 'No se pudo guardar la boleta en BigQuery.');
+    }
+  });
+
   app.delete('/api/trips/:id', requireAuth, async (req: Request, res: Response) => {
     try {
       const userEmail = String(res.locals.userEmail);
@@ -977,24 +1064,124 @@ async function startServer() {
 
   // --- Protected Gemini Endpoints ---
 
-  // 1. Direct local supermarket product search (lider.cl, jumbo.cl, santaisabel.cl)
+  // 1. Generic Google Search product & price lookup (via Gemini Google Search grounding)
   app.post('/api/supermarket-search', requireAuth, async (req: Request, res: Response) => {
     try {
-      const { query, site = 'all' } = req.body ?? {};
+      const { query, location = 'Chile', currency = 'CLP' } = req.body ?? {};
       const safeQuery = sanitizePromptText(query, '', 120);
       if (!safeQuery) {
-        return res.status(400).json({ error: 'Ingresa un producto para buscar en supermercados.' });
+        return res.status(400).json({ error: 'Ingresa un producto para buscar en Google.' });
       }
-      const validSite: SupermarketSite =
-        site === 'lider' || site === 'jumbo' || site === 'santaisabel' ? site : 'all';
+      const safeLocation = sanitizePromptText(location, 'Chile', 100);
+      const safeCurrency = sanitizePromptText(currency, 'CLP', 10);
+      const googleShoppingLink = {
+        title: `Ver "${safeQuery}" en Google Shopping`,
+        uri: `https://www.google.com/search?udm=28&q=${encodeURIComponent(safeQuery)}`,
+      };
 
-      const result = await supermarketService.search(safeQuery, validSite);
-      return res.json(result);
-    } catch (err) {
-      console.error('[Supermarket Search Error]', err);
-      return res.status(500).json({
-        error: 'No se pudo completar la búsqueda en los sitios de supermercados.',
+      // Fast path (~0.6 - 0.9s): parallel streaming JSON-LD catalog lookup with 100% real photos & prices
+      const catalogResult = await catalogSearchService.searchFastCatalog(safeQuery, 8);
+      if (catalogResult.products.length > 0) {
+        return res.json({
+          products: catalogResult.products,
+          sources: [googleShoppingLink, ...catalogResult.sources],
+        });
+      }
+
+      // Fallback path (~2 - 3s): Gemini Google Search grounding with thinking disabled
+      const zeroDecimal = isZeroDecimalCurrency(safeCurrency);
+      const { ai, isVertex } = getAiClient();
+      const response = await ai.models.generateContent({
+        model: getModelName(isVertex),
+        contents: `Busca en Google "${safeQuery}" para comprar en ${safeLocation} (precios en ${safeCurrency}).
+Devuelve las primeras 6 coincidencias reales de productos en venta (como en Google Shopping).
+IMPORTANTE: Incluye ÚNICAMENTE productos donde encuentres un precio numérico real mayor a 0 en ${safeCurrency} (no inventes precios ni devuelvas ítems sin precio).${zeroDecimal ? ` En ${safeCurrency} los precios son ENTEROS sin decimales y el punto (.) es separador de miles (ej: "$2.490" -> 2490, nunca 2.49).` : ''}
+Responde ÚNICAMENTE con un bloque JSON válido con esta estructura exacta (sin texto adicional):
+{
+  "products": [
+    {
+      "name": "Nombre completo del producto con marca y formato",
+      "category": "Una de: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros",
+      "formatQuantity": 1,
+      "unit": "Una de: un, g, kg, ml, L, pack, doc",
+      "estimatedPrice": 2000,
+      "supermarket": "Nombre de la tienda o supermercado (ej: Lider, Jumbo, Unimarc, Santa Isabel, Mercado Libre, Tottus)",
+      "productUrl": "URL directa del producto si aparece en los resultados, o vacío"
+    }
+  ]
+}`,
+        config: {
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: isVertex ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW },
+        },
       });
+
+      const parsed = extractJsonBlock(response.text ?? '{}') as Record<string, unknown>;
+      const rawProducts = Array.isArray(parsed.products) ? parsed.products : [];
+      const mappedProducts = rawProducts
+        .map((raw): Record<string, unknown> => (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}))
+        .filter((raw) => typeof raw.name === 'string' && raw.name.trim())
+        .map((raw) => ({
+          name: String(raw.name).trim(),
+          category: normalizeCategory(raw.category),
+          formatQuantity: Math.max(0.01, toOptionalNumber(raw.formatQuantity) ?? 1),
+          unit: normalizeUnit(raw.unit),
+          estimatedPrice: Math.max(
+            0,
+            zeroDecimal
+              ? Math.round(parseMoneyAmount(raw.estimatedPrice, true) ?? 0)
+              : Math.round((parseMoneyAmount(raw.estimatedPrice, false) ?? 0) * 100) / 100
+          ),
+          supermarket:
+            typeof raw.supermarket === 'string' && raw.supermarket.trim()
+              ? raw.supermarket.trim()
+              : 'Google Shopping',
+          productUrl:
+            typeof raw.productUrl === 'string' && /^https?:\/\//i.test(raw.productUrl.trim())
+              ? raw.productUrl.trim()
+              : undefined,
+          nutrition: null,
+        }));
+
+      const pricedProducts = mappedProducts.filter((p) => p.estimatedPrice > 0);
+      const baseProducts = (pricedProducts.length > 0 ? pricedProducts : mappedProducts).slice(0, 6);
+
+      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      const seenUris = new Set<string>();
+      const sources: Array<{ title: string; uri: string }> = [];
+      for (const chunk of chunks) {
+        const uri = chunk.web?.uri;
+        const title = chunk.web?.title;
+        if (uri && /^https?:\/\//i.test(uri) && !seenUris.has(uri)) {
+          seenUris.add(uri);
+          sources.push({
+            title: title?.trim() || uri,
+            uri,
+          });
+        }
+      }
+
+      const products = baseProducts.map((prod) => {
+        const storeLower = prod.supermarket.toLowerCase();
+        const matchingSource = sources.find(
+          (s) =>
+            s.title.toLowerCase().includes(storeLower) ||
+            s.uri.toLowerCase().includes(storeLower.replace(/\s+/g, ''))
+        );
+        return {
+          ...prod,
+          productUrl: prod.productUrl || matchingSource?.uri,
+        };
+      });
+
+      sources.unshift({
+        title: `Ver "${safeQuery}" en Google Shopping`,
+        uri: `https://www.google.com/search?udm=28&q=${encodeURIComponent(safeQuery)}`,
+      });
+
+      return res.json({ products, sources });
+    } catch (err) {
+      return handleGeminiError(err, res, 'No se pudo completar la búsqueda en Google.');
     }
   });
 
@@ -1017,6 +1204,7 @@ async function startServer() {
       const safeMime = typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
       const safeLocation = sanitizePromptText(location, 'Chile', 100);
       const safeCurrency = sanitizePromptText(currency, 'CLP', 10);
+      const zeroDecimal = isZeroDecimalCurrency(safeCurrency);
 
       const { ai, isVertex } = getAiClient();
 
@@ -1041,10 +1229,10 @@ async function startServer() {
                 text: `${modeInstruction}
 Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
 Responde en español siguiendo estrictamente el esquema JSON.
-- Para "category" usa únicamente: Lácteos, Despensa, Frutas y Verduras, Carnes y Proteínas, Panadería, Bebidas, Congelados, Limpieza y Hogar, Otros.
+- Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
 - Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.
 - Si es un producto no comestible (ej. detergente), marca isFood: false y deja los valores nutricionales en 0.
-- Si la imagen muestra una etiqueta de precio, usa exactamente ese valor en "estimatedPrice" y marca "priceDetectedInImage": true. Si no se ve precio, estima un precio de referencia realista en ${safeCurrency} y marca "priceDetectedInImage": false.`,
+- Si la imagen muestra una etiqueta de precio, usa exactamente ese valor en "estimatedPrice" y marca "priceDetectedInImage": true. Si no se ve precio, estima un precio de referencia realista en ${safeCurrency} y marca "priceDetectedInImage": false.${zeroDecimal ? `\n- En ${safeCurrency} los precios son ENTEROS sin decimales y el punto (.) es separador de miles (ej: "$2.490" -> 2490, NUNCA 2.49 ni 2).` : ''}`,
               },
             ],
           },
@@ -1059,7 +1247,12 @@ Responde en español siguiendo estrictamente el esquema JSON.
               category: { type: Type.STRING, description: 'Categoría del producto.' },
               formatQuantity: { type: Type.NUMBER, description: 'Cantidad numérica del formato de venta (ej: 1, 500, 6).' },
               unit: { type: Type.STRING, description: 'Unidad de medida: un, g, kg, ml, L, pack, doc.' },
-              estimatedPrice: { type: Type.NUMBER, description: 'Precio detectado o estimado en la moneda local.' },
+              estimatedPrice: {
+                type: zeroDecimal ? Type.INTEGER : Type.NUMBER,
+                description: zeroDecimal
+                  ? `Precio entero en ${safeCurrency} sin separadores de miles (ej: 2490 para $2.490).`
+                  : 'Precio detectado o estimado en la moneda local.',
+              },
               priceDetectedInImage: { type: Type.BOOLEAN, description: 'True si el precio estaba visible en la imagen.' },
               supermarket: { type: Type.STRING, description: 'Supermercado si se distingue en la etiqueta, o vacío.' },
               isFood: { type: Type.BOOLEAN, description: 'True si es un producto comestible o bebida.' },
@@ -1080,7 +1273,12 @@ Responde en español siguiendo estrictamente el esquema JSON.
         category: normalizeCategory(parsed.category),
         formatQuantity: Math.max(0.1, toOptionalNumber(parsed.formatQuantity) ?? 1),
         unit: normalizeUnit(parsed.unit),
-        estimatedPrice: Math.max(0, toOptionalNumber(parsed.estimatedPrice) ?? 0),
+        estimatedPrice: Math.max(
+          0,
+          zeroDecimal
+            ? Math.round(parseMoneyAmount(parsed.estimatedPrice, true) ?? 0)
+            : Math.round((parseMoneyAmount(parsed.estimatedPrice, false) ?? 0) * 100) / 100
+        ),
         priceDetectedInImage: Boolean(parsed.priceDetectedInImage),
         supermarket: typeof parsed.supermarket === 'string' ? parsed.supermarket.trim() : '',
         nutritionDetectedInImage: Boolean(parsed.nutritionDetectedInImage),
@@ -1103,6 +1301,243 @@ Responde en español siguiendo estrictamente el esquema JSON.
       return res.json({ product });
     } catch (err) {
       return handleGeminiError(err, res, 'No se pudo leer la imagen. Asegúrate de que el empaque o la tabla nutricional se vean nítidos.');
+    }
+  });
+
+  // 2b. Multimodal receipt / boleta scanner to reconcile prices and purchased items
+  app.post('/api/scan-receipt', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const {
+        imageBase64,
+        mimeType = 'image/jpeg',
+        location = 'Chile',
+        currency = 'CLP',
+        existingItems = [],
+      } = req.body ?? {};
+
+      if (!imageBase64 || typeof imageBase64 !== 'string') {
+        return res.status(400).json({ error: 'No se recibió ninguna imagen de boleta para analizar.' });
+      }
+
+      const cleanBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
+      const safeMime = typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+      const safeLocation = sanitizePromptText(location, 'Chile', 100);
+      const safeCurrency = sanitizePromptText(currency, 'CLP', 10);
+      const zeroDecimal = isZeroDecimalCurrency(safeCurrency);
+      const moneySchemaType = zeroDecimal ? Type.INTEGER : Type.NUMBER;
+
+      const safeExisting = Array.isArray(existingItems)
+        ? existingItems
+            .slice(0, 120)
+            .filter((item): item is { id: string; name: string; quantityToBuy?: number; unitPrice?: number } =>
+              Boolean(item && typeof item.id === 'string' && typeof item.name === 'string')
+            )
+            .map((item) => ({
+              id: item.id,
+              name: sanitizePromptText(item.name, '', 120),
+              quantityToBuy: Number(item.quantityToBuy) || 1,
+              unitPrice: Number(item.unitPrice) || 0,
+            }))
+        : [];
+      const validIds = new Set(safeExisting.map((item) => item.id));
+      const existingById = new Map(safeExisting.map((item) => [item.id, item]));
+
+      const existingListContext =
+        safeExisting.length > 0
+          ? `Lista de compra actual para emparejar (usa exactamente el campo "id" en "matchedItemId" cuando un ítem de la boleta corresponda al mismo producto; si no corresponde a ninguno, deja "matchedItemId" vacío ""):\n${safeExisting
+              .map((i) => `- id="${i.id}" | ${i.name} (cant: ${i.quantityToBuy}, precio est: ${i.unitPrice})`)
+              .join('\n')}`
+          : 'No hay artículos previos en la lista; deja "matchedItemId" vacío "" para todos.';
+
+      const currencyRule = zeroDecimal
+        ? `0. FORMATO DE MONEDA (${safeCurrency} - MUY IMPORTANTE): En ${safeLocation} los precios NO tienen decimales. El punto (.) y la coma (,) en los precios de la boleta son SEPARADORES DE MILES, NUNCA punto decimal (solo los pesos en kg llevan decimales, ej: "1,602 kg"). Convierte TODOS los montos monetarios (receiptTotal, unitPrice, totalPrice, discount) a números ENTEROS exactos sin separadores de miles. Ejemplos obligatorios: "$84.000" -> 84000 (NUNCA 84 ni 84.000); "$2.490" -> 2490 (NUNCA 2.49 ni 2); "$1.290" -> 1290; "$15.990" -> 15990; "$590" -> 590.`
+        : `0. FORMATO DE MONEDA (${safeCurrency}): Devuelve TODOS los montos monetarios (receiptTotal, unitPrice, totalPrice, discount) como números JSON puros sin separador de miles (ej: 12500.50, nunca 12.500,50).`;
+
+      const { ai, isVertex } = getAiClient();
+      const response = await ai.models.generateContent({
+        model: getModelName(isVertex),
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: safeMime,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: `El usuario subió la foto de una boleta o ticket de supermercado.
+Ubicación de referencia: ${safeLocation}. Moneda: ${safeCurrency}.
+Extrae cada línea de producto comprada en la boleta (ignora subtotales, propinas, vueltos, acumulación de puntos o líneas de pago).
+REGLAS CRÍTICAS DE PRECIOS Y CANTIDADES:
+${currencyRule}
+1. "totalPrice" DEBE ser el Total Línea NETO final pagado por esa línea después de restar cualquier descuento (ej: si dice Precio Unitario 1.350, Cant 2, Descuento -$700, Total Línea 2.000 -> totalPrice=2000, discount=700, quantity=2, unitPrice=1000).
+2. "discount" es el monto del descuento aplicado a esa línea en positivo (ej: 700 para -$700, 500 para -$500, 0 si no tiene descuento).
+3. Productos PESABLES (ej: "1,602 kg", "0,858 kg", "0,868 kg"): NO redondees el peso como cantidad de unidades. Pon siempre "quantity": 1, "formatQuantity": <peso exacto, ej 1.602>, "unit": "kg", "unitPrice": <Total Línea neto>, "totalPrice": <Total Línea neto>.
+4. Productos por UNIDAD con múltiples unidades (ej: 2, 4, 12): pon "quantity" exacto, "totalPrice": <Total Línea neto>, y "unitPrice": totalPrice / quantity.
+5. Verifica que la suma de todos los "totalPrice" coincida con "receiptTotal".
+- Para "category" usa únicamente: Carnes, Lácteos, Aseo del hogar, Bebidas, Panadería, Fiambrería, Abarrotes, Otros.
+- Para "unit" usa únicamente: un, g, kg, ml, L, pack, doc.
+
+${existingListContext}`,
+              },
+            ],
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          ...(isVertex ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              supermarket: { type: Type.STRING, description: 'Nombre del supermercado detectado en la boleta.' },
+              receiptTotal: {
+                type: moneySchemaType,
+                description: zeroDecimal
+                  ? `Total final pagado en la boleta como entero en ${safeCurrency} sin separadores de miles (ej: 84000 para $84.000).`
+                  : 'Total final pagado en la boleta.',
+              },
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    receiptName: { type: Type.STRING, description: 'Nombre legible del producto en la boleta.' },
+                    matchedItemId: { type: Type.STRING, description: 'ID exacto del artículo emparejado de la lista, o vacío "".' },
+                    quantity: { type: Type.NUMBER, description: 'Cantidad entera de paquetes/unidades (para pesables en kg/g usar siempre 1).' },
+                    unitPrice: {
+                      type: moneySchemaType,
+                      description: zeroDecimal
+                        ? `Precio unitario neto pagado como entero en ${safeCurrency} sin separadores de miles (ej: 2490 para $2.490).`
+                        : 'Precio unitario neto pagado (totalPrice / quantity).',
+                    },
+                    totalPrice: {
+                      type: moneySchemaType,
+                      description: zeroDecimal
+                        ? `Total línea neto final pagado como entero en ${safeCurrency} sin separadores de miles (ej: 2490 para $2.490).`
+                        : 'Total línea neto final pagado (después de descuentos).',
+                    },
+                    discount: {
+                      type: moneySchemaType,
+                      description: zeroDecimal
+                        ? `Monto positivo del descuento aplicado en esta línea como entero en ${safeCurrency} sin separadores de miles (0 si no hay).`
+                        : 'Monto positivo del descuento aplicado en esta línea (0 si no hay).',
+                    },
+                    category: { type: Type.STRING, description: 'Categoría del producto.' },
+                    formatQuantity: { type: Type.NUMBER, description: 'Cantidad de formato (ej. 1, 500).' },
+                    unit: { type: Type.STRING, description: 'Unidad de medida: un, g, kg, ml, L, pack, doc.' },
+                  },
+                  required: ['receiptName', 'matchedItemId', 'quantity', 'unitPrice', 'totalPrice', 'category', 'formatQuantity', 'unit'],
+                },
+              },
+            },
+            required: ['supermarket', 'receiptTotal', 'items'],
+          },
+        },
+      });
+
+      const parsed = extractJsonBlock(response.text ?? '{}') as Record<string, unknown>;
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      let receiptTotal = Math.max(0, parseMoneyAmount(parsed.receiptTotal, zeroDecimal) ?? 0);
+      let items = rawItems
+        .map((raw): Record<string, unknown> => (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}))
+        .filter((raw) => typeof raw.receiptName === 'string' && raw.receiptName.trim())
+        .map((raw) => {
+          const unit = normalizeUnit(raw.unit);
+          const isWeighted = unit === 'kg' || unit === 'g';
+          const quantity = isWeighted ? 1 : Math.max(1, Math.round(toOptionalNumber(raw.quantity) ?? 1));
+          const discount = Math.max(0, parseMoneyAmount(raw.discount, zeroDecimal) ?? 0);
+          const totalPrice = Math.max(0, parseMoneyAmount(raw.totalPrice, zeroDecimal) ?? 0);
+          const rawUnitPrice = parseMoneyAmount(raw.unitPrice, zeroDecimal);
+          const unitPrice =
+            totalPrice > 0
+              ? Math.round((totalPrice / quantity) * 100) / 100
+              : rawUnitPrice !== null && rawUnitPrice >= 0
+                ? rawUnitPrice
+                : 0;
+          const candidateId = typeof raw.matchedItemId === 'string' ? raw.matchedItemId.trim() : '';
+
+          return {
+            receiptName: String(raw.receiptName).trim(),
+            matchedItemId: validIds.has(candidateId) ? candidateId : '',
+            quantity,
+            unitPrice,
+            totalPrice: totalPrice > 0 ? totalPrice : unitPrice * quantity,
+            discount,
+            category: normalizeCategory(raw.category),
+            formatQuantity: Math.max(0.01, toOptionalNumber(raw.formatQuantity) ?? 1),
+            unit,
+          };
+        });
+
+      // Safety net for zero-decimal currencies (CLP, ARS, COP) in case the model still
+      // misreads "." thousands separators as decimal points (e.g. "$84.000" -> 84, "$2.490" -> 2.49).
+      if (zeroDecimal && items.length > 0) {
+        const nonZeroTotals = items.map((i) => i.totalPrice).filter((p) => p > 0);
+        const maxMoney = Math.max(receiptTotal, ...nonZeroTotals, 0);
+        const hasFractionalMoney =
+          (receiptTotal > 0 && !Number.isInteger(receiptTotal)) ||
+          items.some(
+            (i) =>
+              (i.totalPrice > 0 && !Number.isInteger(i.totalPrice)) ||
+              (i.discount > 0 && !Number.isInteger(i.discount))
+          );
+
+        const matchedRatios = items
+          .map((i) => {
+            const existing = i.matchedItemId ? existingById.get(i.matchedItemId) : undefined;
+            if (!existing || existing.unitPrice < 500 || i.unitPrice <= 0) return null;
+            return existing.unitPrice / i.unitPrice;
+          })
+          .filter((r): r is number => r !== null)
+          .sort((a, b) => a - b);
+        const medianMatchedRatio =
+          matchedRatios.length > 0 ? matchedRatios[Math.floor(matchedRatios.length / 2)] : 0;
+
+        const avgItemTotal =
+          nonZeroTotals.length > 0
+            ? nonZeroTotals.reduce((acc, v) => acc + v, 0) / nonZeroTotals.length
+            : 0;
+
+        const looksDividedByThousand =
+          (hasFractionalMoney && maxMoney < 1000) ||
+          (medianMatchedRatio >= 100 && receiptTotal < 500) ||
+          (items.length >= 2 &&
+            receiptTotal > 0 &&
+            receiptTotal < 500 &&
+            nonZeroTotals.length >= 2 &&
+            avgItemTotal < 100 &&
+            Math.max(...nonZeroTotals) < 200);
+
+        if (looksDividedByThousand) {
+          receiptTotal = Math.round(receiptTotal * 1000);
+          items = items.map((i) => {
+            const scaledTotal = Math.round(i.totalPrice * 1000);
+            const scaledDiscount = Math.round(i.discount * 1000);
+            const scaledUnit =
+              scaledTotal > 0
+                ? Math.round((scaledTotal / i.quantity) * 100) / 100
+                : Math.round(i.unitPrice * 1000);
+            return {
+              ...i,
+              totalPrice: scaledTotal,
+              unitPrice: scaledUnit,
+              discount: scaledDiscount,
+            };
+          });
+        } else {
+          receiptTotal = Math.round(receiptTotal);
+        }
+      }
+
+      return res.json({
+        supermarket: typeof parsed.supermarket === 'string' ? parsed.supermarket.trim() : '',
+        receiptTotal,
+        items,
+      });
+    } catch (err) {
+      return handleGeminiError(err, res, 'No se pudo leer la boleta. Asegúrate de que el texto y los precios sean legibles.');
     }
   });
 

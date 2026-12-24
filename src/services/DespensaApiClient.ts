@@ -134,6 +134,20 @@ export class DespensaApiClient {
     }
   }
 
+  async saveTripReceipt(
+    tripId: string,
+    receiptImage: string | null
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      return await this.requestJson(`/api/trips/${encodeURIComponent(tripId)}/receipt`, {
+        method: 'PUT',
+        body: JSON.stringify({ receiptImage }),
+      });
+    } catch (err) {
+      throw err instanceof Error ? err : new Error('No se pudo guardar la boleta.');
+    }
+  }
+
   async deleteTrip(tripId: string): Promise<{ ok: boolean; message: string }> {
     try {
       return await this.requestJson(`/api/trips/${encodeURIComponent(tripId)}`, {

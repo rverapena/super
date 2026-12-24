@@ -607,7 +607,7 @@ export function QuickAddShoppingItemSheet({
 }: QuickAddShoppingItemSheetProps) {
   useDialogA11y(onClose);
   const [name, setName] = useState('');
-  const [category, setCategory] = useState<ProductCategory>('Despensa');
+  const [category, setCategory] = useState<ProductCategory>('Abarrotes');
   const [formatQuantity, setFormatQuantity] = useState('1');
   const [unit, setUnit] = useState<UnitOfMeasure>('un');
   const [quantityToBuy, setQuantityToBuy] = useState('1');

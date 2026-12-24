@@ -11,12 +11,10 @@ import {
   RefreshCw,
   Search,
   ShoppingCart,
-  Store,
   X,
 } from 'lucide-react';
 import type { ScannedProductDraft, SearchSource, StorePreferences } from '../types';
 import { scanProductImage, searchSupermarketProducts } from '../services/api';
-import type { SupermarketSite } from '../services/api';
 import { compressImageFile, formatCurrency, formatSaleUnit } from '../utils/formatters';
 import { NutritionPanel } from './NutritionPanel';
 
@@ -28,13 +26,6 @@ interface DiscoverAndScanViewProps {
   onReviewInForm: (draft: ScannedProductDraft) => void;
 }
 
-const SITE_OPTIONS: Array<{ value: SupermarketSite; label: string; domain: string }> = [
-  { value: 'all', label: 'Todos los sitios', domain: 'lider.cl, jumbo.cl, santaisabel.cl' },
-  { value: 'lider', label: 'Lider (lider.cl)', domain: 'lider.cl' },
-  { value: 'jumbo', label: 'Jumbo (jumbo.cl)', domain: 'jumbo.cl' },
-  { value: 'santaisabel', label: 'Santa Isabel (santaisabel.cl)', domain: 'santaisabel.cl' },
-];
-
 const QUICK_QUERIES = [
   'Leche descremada 1L',
   'Avena integral',
@@ -42,6 +33,38 @@ const QUICK_QUERIES = [
   'Yogurt griego sin azúcar',
   'Pasta integral 500g',
 ];
+
+function toImageSearchKey(productName: string): string {
+  const cleaned = productName
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:kg|g|gr|ml|l|lt|cc|un|pack|doc)\b/gi, ' ')
+    .replace(/\b(pote|granel|sin\s+az[uú]car|sin\s+endulzar|no\s+endulzado|sabor|natural|trozo|envase|botella|lata|desechable|retornable|aprox|drenado|neto|pouch)\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.split(' ').slice(0, 3).join(' ');
+}
+
+async function fetchProductImageAsync(
+  searchKey: string,
+  signal: AbortSignal
+): Promise<string | undefined> {
+  if (!searchKey) return undefined;
+  try {
+    const resp = await fetch(
+      `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchKey)}&search_simple=1&action=process&json=1&page_size=5&fields=image_front_small_url,image_url`,
+      { signal }
+    );
+    if (!resp.ok) return undefined;
+    const data = (await resp.json()) as {
+      products?: Array<{ image_front_small_url?: string; image_url?: string }>;
+    };
+    const match = data.products?.find((p) => p.image_front_small_url || p.image_url);
+    const url = match?.image_front_small_url || match?.image_url;
+    return url && /^https?:\/\//i.test(url) ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function DiscoverAndScanView({
   initialMode,
@@ -51,7 +74,6 @@ export function DiscoverAndScanView({
   onReviewInForm,
 }: DiscoverAndScanViewProps) {
   const [mode, setMode] = useState<'search' | 'scan'>(initialMode);
-  const [selectedSite, setSelectedSite] = useState<SupermarketSite>('all');
 
   // Sync if user navigated from MasterListView quick button
   useEffect(() => {
@@ -104,10 +126,9 @@ export function DiscoverAndScanView({
     }
   }, [mode]);
 
-  const runSearch = async (term: string, siteOverride?: SupermarketSite) => {
+  const runSearch = async (term: string) => {
     const clean = term.trim();
     if (!clean) return;
-    const targetSite = siteOverride ?? selectedSite;
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
@@ -118,20 +139,50 @@ export function DiscoverAndScanView({
     setSearchWarning(null);
     setSavedIndices(new Set());
     try {
-      const data = await searchSupermarketProducts(clean, preferences, targetSite, controller.signal);
+      const data = await searchSupermarketProducts(clean, preferences, controller.signal);
       if (controller.signal.aborted) return;
       setResults(data.products);
       setSources(data.sources);
       setSearchWarning(data.warning ?? null);
       if (data.products.length === 0 && !data.warning) {
-        setSearchError('No se encontraron productos específicos en el sitio seleccionado. Prueba con otro término o sitio.');
+        setSearchError('No se encontraron coincidencias. Prueba con otro término.');
+      } else {
+        const missingPhotos = data.products.filter((p) => !p.imagePreview);
+        if (missingPhotos.length > 0) {
+          // Load fallback product thumbnails asynchronously only for items without catalog photos
+          void (async () => {
+            const uniqueKeys = Array.from(
+              new Set(missingPhotos.map((p) => toImageSearchKey(p.name)).filter(Boolean))
+            );
+            const fallbackKey = toImageSearchKey(clean);
+            const imgMap = new Map<string, string | undefined>();
+            await Promise.all(
+              uniqueKeys.map(async (k) => {
+                let img = await fetchProductImageAsync(k, controller.signal);
+                if (!img && fallbackKey && fallbackKey !== k) {
+                  img = await fetchProductImageAsync(fallbackKey, controller.signal);
+                }
+                imgMap.set(k, img);
+              })
+            );
+            if (controller.signal.aborted) return;
+            setResults((prev) =>
+              prev.map((item) => {
+                if (item.imagePreview) return item;
+                const k = toImageSearchKey(item.name);
+                const img = imgMap.get(k);
+                return img ? { ...item, imagePreview: img } : item;
+              })
+            );
+          })();
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setResults([]);
       setSources([]);
       setSearchWarning(null);
-      setSearchError(err instanceof Error ? err.message : 'Error al buscar en supermercados.');
+      setSearchError(err instanceof Error ? err.message : 'Error al buscar en Google.');
     } finally {
       if (searchAbortRef.current === controller) {
         setSearching(false);
@@ -227,10 +278,10 @@ export function DiscoverAndScanView({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-stone-900 dark:text-zinc-100">
-              Cargar a la lista de productos
+              Buscar nuevos productos
             </h1>
             <p className="text-xs text-stone-500 dark:text-zinc-400 mt-0.5">
-              Busca precios en supermercados locales o escanea un empaque y su tabla nutricional
+              Busca precios en Google o escanea un empaque y su tabla nutricional
             </p>
           </div>
 
@@ -246,43 +297,20 @@ export function DiscoverAndScanView({
           </button>
         </div>
 
-        {/* Mode Segmented Control with Direct Supermarket Site Selector */}
+        {/* Mode Segmented Control */}
         <div className="grid grid-cols-2 gap-1 p-1 bg-stone-100 dark:bg-[#272A30] rounded-xl">
-          <div
-            className={`min-h-[44px] px-3 rounded-lg flex items-center gap-2 transition-colors ${
+          <button
+            type="button"
+            onClick={() => setMode('search')}
+            className={`min-h-[44px] px-3 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
               mode === 'search'
                 ? 'bg-white dark:bg-[#1F2125] text-stone-900 dark:text-zinc-100 shadow-sm'
                 : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-100'
             }`}
           >
-            <Store className="w-4 h-4 shrink-0 text-[#1B6B4A] dark:text-[#4CD49A]" />
-            <select
-              aria-label="Seleccionar supermercado para buscar"
-              value={selectedSite}
-              onClick={() => {
-                if (mode !== 'search') setMode('search');
-              }}
-              onChange={(e) => {
-                const nextSite = e.target.value as SupermarketSite;
-                setSelectedSite(nextSite);
-                setMode('search');
-                if (query.trim()) {
-                  runSearch(query, nextSite);
-                }
-              }}
-              className="w-full bg-transparent text-sm font-semibold focus:outline-none cursor-pointer truncate"
-            >
-              {SITE_OPTIONS.map((opt) => (
-                <option
-                  key={opt.value}
-                  value={opt.value}
-                  className="bg-white dark:bg-[#1F2125] text-stone-900 dark:text-zinc-100"
-                >
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+            <Search className="w-4 h-4 text-[#1B6B4A] dark:text-[#4CD49A]" />
+            <span>Búsqueda en Google</span>
+          </button>
 
           <button
             type="button"
@@ -329,9 +357,9 @@ export function DiscoverAndScanView({
 
             <div className="flex items-center justify-between flex-wrap gap-2 text-xs text-stone-500 dark:text-zinc-400">
               <span>
-                Búsqueda directa en:{' '}
+                Búsqueda genérica en Google · Primeras coincidencias en{' '}
                 <strong className="font-medium text-stone-700 dark:text-zinc-300">
-                  {SITE_OPTIONS.find((s) => s.value === selectedSite)?.domain}
+                  {preferences.location} ({preferences.currency})
                 </strong>
               </span>
               <button
@@ -392,10 +420,10 @@ export function DiscoverAndScanView({
             <div className="bg-white dark:bg-[#1F2125] rounded-2xl border border-stone-200/80 dark:border-[#32363E] p-8 text-center space-y-2">
               <Loader2 className="w-6 h-6 text-[#1B6B4A] dark:text-[#4CD49A] animate-spin mx-auto" />
               <p className="text-sm font-medium text-stone-800 dark:text-zinc-200">
-                Consultando productos y precios en supermercados locales...
+                Consultando primeras coincidencias en Google...
               </p>
               <p className="text-xs text-stone-500 dark:text-zinc-400">
-                Obteniendo formato de venta, precio estimado y perfil nutricional simple
+                Obteniendo precios, tiendas y formatos disponibles en {preferences.location}
               </p>
             </div>
           )}
@@ -417,7 +445,10 @@ export function DiscoverAndScanView({
                               src={item.imagePreview}
                               alt={item.name}
                               referrerPolicy="no-referrer"
-                              className="w-14 h-14 rounded-xl object-cover border border-stone-200 dark:border-[#32363E] shrink-0 bg-white"
+                              onError={(e) => {
+                                e.currentTarget.style.display = 'none';
+                              }}
+                              className="w-16 h-16 rounded-xl object-contain border border-stone-200 dark:border-[#32363E] shrink-0 bg-white p-1"
                             />
                           )}
                           <div className="flex-1 min-w-0">
@@ -438,6 +469,20 @@ export function DiscoverAndScanView({
                               <span>{item.supermarket}</span>
                               <span aria-hidden="true">·</span>
                               <span>{item.category}</span>
+                              {item.productUrl && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <a
+                                    href={item.productUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-0.5 text-[#1B6B4A] dark:text-[#4CD49A] hover:underline font-medium"
+                                  >
+                                    <span>Ver</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>

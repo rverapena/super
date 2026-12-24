@@ -19,6 +19,25 @@ interface RawTripRow {
   supermarket: string;
   created_at: unknown;
   completed_at: unknown;
+  imagen_boleta_b64?: string | null;
+}
+
+function base64ToDataUrl(base64Value: unknown): string | undefined {
+  if (!base64Value || typeof base64Value !== 'string') return undefined;
+  const clean = base64Value.trim();
+  if (!clean) return undefined;
+  if (clean.startsWith('data:image/')) return clean;
+  const isPng = clean.startsWith('iVBORw0KGgo');
+  const mimeType = isPng ? 'image/png' : 'image/jpeg';
+  return `data:${mimeType};base64,${clean}`;
+}
+
+function dataUrlToBase64(dataUrl?: string | null): string {
+  if (!dataUrl || typeof dataUrl !== 'string') return '';
+  const trimmed = dataUrl.trim();
+  if (!trimmed) return '';
+  const base64 = trimmed.includes(',') ? trimmed.split(',')[1] : trimmed;
+  return base64 ? base64.trim() : '';
 }
 
 interface RawReplacementStruct {
@@ -74,7 +93,8 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
     try {
       const [tripRows, itemRows] = await Promise.all([
         this.runQuery<RawTripRow>(
-          `SELECT id, title, planned_date, supermarket, created_at, completed_at
+          `SELECT id, title, planned_date, supermarket, created_at, completed_at,
+                  TO_BASE64(imagen_boleta) AS imagen_boleta_b64
            FROM ${this.table('shopping_trips')}
            WHERE LOWER(user_email) IN ('rverap@gmail.com', 'yoselin.andrea.diaz@gmail.com')
            ORDER BY planned_date DESC, created_at DESC`
@@ -117,6 +137,7 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
         supermarket: row.supermarket,
         createdAt: this.unwrapTimestamp(row.created_at),
         completedAt: this.unwrapOptionalTimestamp(row.completed_at),
+        receiptImage: base64ToDataUrl(row.imagen_boleta_b64),
         items: itemsByTrip.get(row.id) ?? [],
       }));
     } catch (err) {
@@ -128,12 +149,13 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
     try {
       const email = userEmail.trim().toLowerCase();
       const now = new Date().toISOString();
+      const receiptBase64 = dataUrlToBase64(trip.receiptImage);
 
       await this.runQuery(
         `INSERT INTO ${this.table('shopping_trips')}
-         (id, user_email, title, planned_date, supermarket, created_at, completed_at, updated_at)
+         (id, user_email, title, planned_date, supermarket, created_at, completed_at, updated_at, imagen_boleta)
          VALUES
-         (@id, @userEmail, @title, DATE(@plannedDate), @supermarket, TIMESTAMP(@createdAt), IF(@completedAt = '', NULL, TIMESTAMP(@completedAt)), TIMESTAMP(@updatedAt))`,
+         (@id, @userEmail, @title, DATE(@plannedDate), @supermarket, TIMESTAMP(@createdAt), IF(@completedAt = '', NULL, TIMESTAMP(@completedAt)), TIMESTAMP(@updatedAt), IF(@receiptBase64 = '', NULL, FROM_BASE64(@receiptBase64)))`,
         {
           id: trip.id,
           userEmail: email,
@@ -143,6 +165,7 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
           createdAt: trip.createdAt || now,
           completedAt: trip.completedAt ?? '',
           updatedAt: now,
+          receiptBase64,
         }
       );
 
@@ -203,6 +226,40 @@ export class ShoppingTripRepository extends BaseBigQueryRepository {
       return true;
     } catch (err) {
       throw new BigQueryRepositoryError('No se pudo actualizar la compra en BigQuery.', err);
+    }
+  }
+
+  async updateTripReceipt(
+    _userEmail: string,
+    tripId: string,
+    receiptImage: string | null
+  ): Promise<boolean> {
+    try {
+      const existing = await this.runQuery<{ id: string }>(
+        `SELECT id FROM ${this.table('shopping_trips')}
+         WHERE id = @tripId AND LOWER(user_email) IN ('rverap@gmail.com', 'yoselin.andrea.diaz@gmail.com')
+         LIMIT 1`,
+        { tripId }
+      );
+      if (existing.length === 0) return false;
+
+      const receiptBase64 = dataUrlToBase64(receiptImage);
+      const now = new Date().toISOString();
+
+      await this.runQuery(
+        `UPDATE ${this.table('shopping_trips')}
+         SET imagen_boleta = IF(@receiptBase64 = '', NULL, FROM_BASE64(@receiptBase64)),
+             updated_at = TIMESTAMP(@now)
+         WHERE id = @tripId AND LOWER(user_email) IN ('rverap@gmail.com', 'yoselin.andrea.diaz@gmail.com')`,
+        {
+          tripId,
+          receiptBase64,
+          now,
+        }
+      );
+      return true;
+    } catch (err) {
+      throw new BigQueryRepositoryError('No se pudo guardar la boleta en BigQuery.', err);
     }
   }
 

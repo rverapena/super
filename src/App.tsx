@@ -9,6 +9,7 @@ import {
   Moon,
   Plus,
   RefreshCw,
+  Search,
   ShoppingBasket,
   Sun,
   WifiOff,
@@ -428,6 +429,48 @@ export default function App() {
     }
   };
 
+  const handleSaveTripReceipt = async (
+    tripId: string,
+    receiptImage: string | null
+  ): Promise<boolean> => {
+    try {
+      const res = await despensaApi.saveTripReceipt(tripId, receiptImage);
+      updateTrip(tripId, (t) => ({
+        ...t,
+        receiptImage: receiptImage ?? undefined,
+      }));
+      showSuccessBanner(res.message);
+      return true;
+    } catch (err) {
+      showErrorBanner(err instanceof Error ? err.message : 'No se pudo guardar la boleta.');
+      return false;
+    }
+  };
+
+  const handleApplyReceiptCorrections = async (
+    tripId: string,
+    updatedItems: ShoppingListItem[],
+    newReceiptImage?: string | null
+  ): Promise<boolean> => {
+    try {
+      await despensaApi.replaceTripItems(tripId, updatedItems);
+      if (newReceiptImage !== undefined) {
+        await despensaApi.saveTripReceipt(tripId, newReceiptImage);
+      }
+      updateTrip(tripId, (t) => ({
+        ...t,
+        items: updatedItems,
+        receiptImage: newReceiptImage !== undefined ? (newReceiptImage ?? undefined) : t.receiptImage,
+      }));
+      clearTripDirty(tripId);
+      showSuccessBanner('Precios y compras actualizados desde la boleta.');
+      return true;
+    } catch (err) {
+      showErrorBanner(err instanceof Error ? err.message : 'No se pudieron aplicar las correcciones.');
+      return false;
+    }
+  };
+
   const handleDeleteTrip = (tripId: string) => {
     const target = shoppingTrips.find((t) => t.id === tripId);
     if (!target) return;
@@ -795,27 +838,49 @@ export default function App() {
       quantityToBuy: number;
       estimatedPrice: number;
       supermarket: string;
+      nutrition?: NutritionInfo | null;
+      imagePreview?: string;
+      alsoSaveToMaster?: boolean;
     }
-  ) => {
+  ): Promise<boolean> => {
     const trip = shoppingTrips.find((t) => t.id === tripId);
-    if (!trip) return;
-
-    const newItem: ShoppingListItem = {
-      id: createId('s'),
-      masterProductId: null,
-      name: data.name,
-      category: data.category,
-      formatQuantity: data.formatQuantity,
-      unit: data.unit,
-      quantityToBuy: data.quantityToBuy,
-      unitPrice: data.estimatedPrice,
-      estimatedPrice: data.estimatedPrice,
-      supermarket: data.supermarket,
-      status: 'pending',
-      nutrition: null,
-    };
+    if (!trip) return false;
 
     try {
+      let masterProductId: string | null = null;
+      if (data.alsoSaveToMaster) {
+        const masterPayload: MasterProduct = {
+          id: createId('m'),
+          name: data.name,
+          category: data.category,
+          formatQuantity: data.formatQuantity,
+          unit: data.unit,
+          estimatedPrice: data.estimatedPrice,
+          supermarket: data.supermarket,
+          nutrition: data.nutrition ?? null,
+          imagePreview: data.imagePreview,
+          updatedAt: new Date().toISOString(),
+        };
+        const res = await despensaApi.createMasterProduct(masterPayload);
+        masterProductId = res.product.id;
+        setMasterProducts((prev) => [res.product, ...prev]);
+      }
+
+      const newItem: ShoppingListItem = {
+        id: createId('s'),
+        masterProductId,
+        name: data.name,
+        category: data.category,
+        formatQuantity: data.formatQuantity,
+        unit: data.unit,
+        quantityToBuy: data.quantityToBuy,
+        unitPrice: data.estimatedPrice,
+        estimatedPrice: data.estimatedPrice,
+        supermarket: data.supermarket,
+        status: 'pending',
+        nutrition: data.nutrition ?? null,
+      };
+
       await despensaApi.upsertTripItem(tripId, newItem, 0);
       if (trip.completedAt) {
         await despensaApi.updateTripMeta(tripId, { completedAt: null });
@@ -826,8 +891,10 @@ export default function App() {
         items: [newItem, ...t.items],
       }));
       showSuccessBanner(`"${newItem.name}" agregado a la compra`);
+      return true;
     } catch (err) {
       showErrorBanner(err instanceof Error ? err.message : 'No se pudo agregar el artículo a la compra.');
+      return false;
     }
   };
 
@@ -1130,26 +1197,12 @@ export default function App() {
                 setActiveTab('discover');
               }}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                activeTab === 'discover' && discoverMode === 'search'
+                activeTab === 'discover'
                   ? 'border-[#1B6B4A] dark:border-[#4CD49A] text-stone-900 dark:text-zinc-100 font-semibold'
                   : 'border-transparent text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-100'
               }`}
             >
-              Supermercados
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDiscoverMode('scan');
-                setActiveTab('discover');
-              }}
-              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                activeTab === 'discover' && discoverMode === 'scan'
-                  ? 'border-[#1B6B4A] dark:border-[#4CD49A] text-stone-900 dark:text-zinc-100 font-semibold'
-                  : 'border-transparent text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-100'
-              }`}
-            >
-              Escanear
+              Buscar nuevos productos
             </button>
           </nav>
 
@@ -1275,6 +1328,7 @@ export default function App() {
               onRemoveItem={(itemId) => handleRemoveShoppingItem(selectedTrip.id, itemId)}
               onAddFromMaster={(product) => addMasterProductToTrip(product, selectedTrip.id)}
               onAddCustomItem={(data) => handleAddCustomShoppingItem(selectedTrip.id, data)}
+              onAddScannedItem={(data) => handleAddCustomShoppingItem(selectedTrip.id, data)}
               onDecrementMasterInList={(masterId) =>
                 decrementMasterInTrip(selectedTrip.id, masterId)
               }
@@ -1284,6 +1338,8 @@ export default function App() {
               hasUnsavedChanges={dirtyTripIds.has(selectedTrip.id)}
               isSavingChanges={savingTripId === selectedTrip.id}
               onSaveChanges={() => handleSaveTripChanges(selectedTrip.id)}
+              onSaveReceiptImage={handleSaveTripReceipt}
+              onApplyReceiptCorrections={handleApplyReceiptCorrections}
             />
           ) : (
             <ShoppingTripsOverview
@@ -1296,6 +1352,8 @@ export default function App() {
               onDuplicateTrip={handleDuplicateTrip}
               onDeleteTrip={handleDeleteTrip}
               onOpenReports={() => setActiveTab('reports')}
+              onSaveReceiptImage={handleSaveTripReceipt}
+              onApplyReceiptCorrections={handleApplyReceiptCorrections}
             />
           ))}
 
@@ -1427,16 +1485,19 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab('discover')}
+            onClick={() => {
+              setDiscoverMode('search');
+              setActiveTab('discover');
+            }}
             className={`flex flex-col items-center justify-center gap-0.5 transition-colors ${
               activeTab === 'discover'
                 ? 'text-[#1B6B4A] dark:text-[#4CD49A]'
                 : 'text-stone-500 dark:text-zinc-400'
             }`}
           >
-            <Camera className="w-[22px] h-[22px]" />
-            <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
-              Cargar
+            <Search className="w-[22px] h-[22px]" />
+            <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap truncate max-w-full px-1">
+              Buscar nuevos productos
             </span>
           </button>
         </div>

@@ -1,4 +1,11 @@
-import type { NutritionInfo, ScannedProductDraft, SearchSource, StorePreferences } from '../types';
+import type {
+  NutritionInfo,
+  ScannedProductDraft,
+  ScannedReceiptResult,
+  SearchSource,
+  ShoppingListItem,
+  StorePreferences,
+} from '../types';
 
 // Session token is held strictly in JS memory (never localStorage or sessionStorage)
 let inMemoryAuthToken: string | null = null;
@@ -131,8 +138,6 @@ export async function logoutStaticAccount(): Promise<void> {
 
 // --- Protected Grocery & Nutrition API ---
 
-export type SupermarketSite = 'all' | 'lider' | 'jumbo' | 'santaisabel';
-
 export interface SupermarketSearchResponse {
   products: ScannedProductDraft[];
   sources: SearchSource[];
@@ -142,7 +147,6 @@ export interface SupermarketSearchResponse {
 export async function searchSupermarketProducts(
   query: string,
   preferences: StorePreferences,
-  site: SupermarketSite = 'all',
   signal?: AbortSignal
 ): Promise<SupermarketSearchResponse> {
   const res = await authFetch('/api/supermarket-search', {
@@ -151,7 +155,6 @@ export async function searchSupermarketProducts(
     signal,
     body: JSON.stringify({
       query,
-      site,
       location: preferences.location,
       supermarket: preferences.supermarket,
       currency: preferences.currency,
@@ -160,7 +163,7 @@ export async function searchSupermarketProducts(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || 'Error al buscar productos en supermercados locales.');
+    throw new Error(data.error || 'Error al buscar productos en Google.');
   }
   return data as SupermarketSearchResponse;
 }
@@ -188,6 +191,36 @@ export async function scanProductImage(
     throw new Error(data.error || 'Error al analizar la imagen del producto.');
   }
   return data as { product: ScannedProductDraft };
+}
+
+export async function scanReceiptImage(
+  imageBase64: string,
+  mimeType: string,
+  preferences: StorePreferences,
+  existingItems: ShoppingListItem[]
+): Promise<ScannedReceiptResult> {
+  const res = await authFetch('/api/scan-receipt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      imageBase64,
+      mimeType,
+      location: preferences.location,
+      currency: preferences.currency,
+      existingItems: existingItems.map((i) => ({
+        id: i.id,
+        name: i.status === 'replaced' && i.replacement ? i.replacement.name : i.name,
+        quantityToBuy: i.quantityToBuy,
+        unitPrice: i.unitPrice,
+      })),
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Error al analizar la boleta.');
+  }
+  return data as ScannedReceiptResult;
 }
 
 export async function lookupProductNutrition(
